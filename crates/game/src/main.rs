@@ -1,5 +1,8 @@
-use bevy::{asset::AssetPlugin, input::mouse::MouseWheel, prelude::*};
-use std::{collections::BTreeSet, path::PathBuf};
+use bevy::{
+    app::ScheduleRunnerPlugin, asset::AssetPlugin, input::mouse::MouseWheel, prelude::*,
+    window::ExitCondition, winit::WinitPlugin,
+};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 mod floor_picker;
 mod floors;
@@ -7,6 +10,7 @@ mod physics;
 mod playtest;
 mod prop_picker;
 mod props;
+mod remote;
 mod rooms;
 mod walls;
 use rooms::{Cell, Edge, Stair, TILE};
@@ -22,75 +26,99 @@ fn project_root() -> PathBuf {
 }
 
 fn main() {
+    let options = match remote::Options::parse(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
     let root = project_root();
     let assets = root.join("dungeon_pack/Assets/gltf");
     assert!(assets.is_dir(), "dungeon_pack/Assets/gltf must exist");
-    App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(AssetPlugin {
-                    file_path: assets.to_string_lossy().into_owned(),
+    let mut app = App::new();
+    let plugins = DefaultPlugins.set(AssetPlugin {
+        file_path: assets.to_string_lossy().into_owned(),
+        ..default()
+    });
+    if options.headless {
+        // No OS window: the editor camera renders to an image and a plain `Window`
+        // entity stands in for the real one so UI, picking and input still work.
+        app.add_plugins((
+            plugins
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
                     ..default()
                 })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "Dungeon builder / Level editor".into(),
-                        resolution: (1440, 960).into(),
-                        ..default()
-                    }),
-                    ..default()
-                }),
-        )
-        .add_plugins(playtest::PlaytestPlugin)
-        .insert_resource(ClearColor(Color::srgb(0.035, 0.045, 0.065)))
-        .insert_resource(GlobalAmbientLight {
-            color: Color::WHITE,
-            brightness: 400.,
+                .disable::<WinitPlugin>(),
+            ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(1. / 60.)),
+        ));
+    } else {
+        app.add_plugins(plugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Dungeon builder / Level editor".into(),
+                resolution: (options.size.x, options.size.y).into(),
+                ..default()
+            }),
             ..default()
-        })
-        .insert_resource(Editor {
-            height: 0,
-            spawn: None,
-            undo: vec![],
-            rooms: BTreeSet::new(),
-            regions: vec![],
-            walls: WallOverrides::new(),
-            stairs: BTreeSet::new(),
-            floors: crate::floors::Overrides::new(),
-            props: vec![],
-            status: "Ready - drag on the grid to select floor cells".into(),
-        })
-        .init_resource::<View>()
-        .init_resource::<RoomTool>()
-        .add_systems(
-            Startup,
-            (
-                setup,
-                setup_wall_highlight,
-                setup_floor_highlight,
-                floor_picker::setup.after(setup),
-                prop_picker::setup,
-            ),
+        }));
+    }
+    app.add_plugins((
+        playtest::PlaytestPlugin,
+        remote::RemoteControlPlugin(options),
+    ))
+    .insert_resource(ClearColor(Color::srgb(0.035, 0.045, 0.065)))
+    .insert_resource(GlobalAmbientLight {
+        color: Color::WHITE,
+        brightness: 400.,
+        ..default()
+    })
+    .insert_resource(Editor {
+        height: 0,
+        spawn: None,
+        undo: vec![],
+        rooms: BTreeSet::new(),
+        regions: vec![],
+        walls: WallOverrides::new(),
+        stairs: BTreeSet::new(),
+        floors: crate::floors::Overrides::new(),
+        props: vec![],
+        status: "Ready - drag on the grid to select floor cells".into(),
+    })
+    .init_resource::<View>()
+    .init_resource::<RoomTool>()
+    .init_resource::<Dirty>()
+    .add_systems(
+        Startup,
+        (
+            setup,
+            setup_wall_highlight,
+            setup_floor_highlight,
+            floor_picker::setup.after(setup),
+            prop_picker::setup,
+        ),
+    )
+    .add_systems(
+        Update,
+        (
+            navigate,
+            edit,
+            rebuild,
+            floor_visibility,
+            update_wall_highlight,
+            update_floor_highlight,
+            draw_grid,
+            update_inspector,
+            update_floor_inspector,
+            floor_picker::update,
+            prop_picker::update,
+            prop_picker::model_layers,
+            props::preview,
         )
-        .add_systems(
-            Update,
-            (
-                navigate,
-                edit,
-                floor_visibility,
-                update_wall_highlight,
-                update_floor_highlight,
-                draw_grid,
-                update_inspector,
-                update_floor_inspector,
-                floor_picker::update,
-                prop_picker::update,
-                prop_picker::model_layers,
-                props::preview,
-            )
-                .chain(),
-        )
-        .run();
+            .chain(),
+    )
+    .run();
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -255,31 +283,41 @@ impl Editor {
             return Err("Select one room tile".into());
         }
         let current = self.selected_stair(selection);
-        let mut plan = self.snapshot();
         let next = match (action, current) {
             (FloorAction::Stairs, None) => Some(Stair {
                 base: selection.start,
                 rotation: 0,
             }),
-            (FloorAction::Floor, Some(stair)) => {
-                plan.stairs.remove(&stair);
-                None
-            }
-            (FloorAction::RotateLeft | FloorAction::RotateRight, Some(stair)) => {
-                plan.stairs.remove(&stair);
-                Some(Stair {
-                    rotation: (stair.rotation
-                        + if action == FloorAction::RotateLeft {
-                            3
-                        } else {
-                            1
-                        })
-                        % 4,
-                    ..stair
-                })
-            }
+            (FloorAction::Floor, Some(_)) => None,
+            (FloorAction::RotateLeft | FloorAction::RotateRight, Some(stair)) => Some(Stair {
+                rotation: (stair.rotation
+                    + if action == FloorAction::RotateLeft {
+                        3
+                    } else {
+                        1
+                    })
+                    % 4,
+                ..stair
+            }),
             _ => return Err("Action unavailable for this tile".into()),
         };
+        self.plan_stair_change(selection, next)
+    }
+
+    /// Replace whatever stair touches the selected tile with `next` (or none),
+    /// keeping landings, walls, floors, props and the spawn point consistent.
+    fn plan_stair_change(
+        &self,
+        selection: FloorSelection,
+        next: Option<Stair>,
+    ) -> Result<Snapshot, String> {
+        if selection.start != selection.end || !self.rooms.contains(&selection.start) {
+            return Err("Select one room tile".into());
+        }
+        let mut plan = self.snapshot();
+        if let Some(stair) = self.selected_stair(selection) {
+            plan.stairs.remove(&stair);
+        }
         if let Some(stair) = next {
             rooms::add_stair(&mut plan.rooms, &mut plan.stairs, stair, &mut plan.regions)?;
         }
@@ -791,17 +829,46 @@ fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Pl
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn edit(
+/// Set when the level changed and the placed models must be regenerated.
+#[derive(Resource, Default)]
+struct Dirty(bool);
+
+fn rebuild(
     mut commands: Commands,
     server: Res<AssetServer>,
+    placed: Query<Entity, With<Placed>>,
+    mut editor: ResMut<Editor>,
+    mut dirty: ResMut<Dirty>,
+) {
+    if !dirty.0 {
+        return;
+    }
+    dirty.0 = false;
+    let Editor {
+        rooms,
+        walls,
+        stairs,
+        regions,
+        ..
+    } = &mut *editor;
+    rooms::prune_connections(rooms, walls, stairs, regions);
+    for entity in &placed {
+        commands.entity(entity).despawn();
+    }
+    for placement in &props::placements(&editor.snapshot()) {
+        spawn_placement(&mut commands, &server, placement);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     window: Single<&Window>,
     camera: Single<(&Camera, &GlobalTransform), With<EditorCamera>>,
-    placed: Query<Entity, With<Placed>>,
     mut editor: ResMut<Editor>,
     mut room_tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
     play: Res<playtest::Playtest>,
 ) {
     if play.active {
@@ -837,10 +904,12 @@ fn edit(
     if keys.just_pressed(KeyCode::KeyH) {
         room_tool.show_all = !room_tool.show_all;
     }
-    if mouse.just_pressed(MouseButton::Right)
-        || keys.just_pressed(KeyCode::Escape)
-        || !window.focused
-    {
+    // Losing focus only drops an in-progress drag; selections survive so a remote
+    // collaborator can keep working while this window is in the background.
+    if !window.focused {
+        room_tool.drag = None;
+    }
+    if mouse.just_pressed(MouseButton::Right) || keys.just_pressed(KeyCode::Escape) {
         room_tool.drag = None;
         room_tool.selected_wall = None;
         room_tool.selected_floor = None;
@@ -1068,20 +1137,7 @@ fn edit(
         room_tool.drag = None;
     }
     if rebuild {
-        let Editor {
-            rooms,
-            walls,
-            stairs,
-            regions,
-            ..
-        } = &mut *editor;
-        rooms::prune_connections(rooms, walls, stairs, regions);
-        for entity in &placed {
-            commands.entity(entity).despawn();
-        }
-        for placement in &props::placements(&editor.snapshot()) {
-            spawn_placement(&mut commands, &server, placement);
-        }
+        dirty.0 = true;
     }
 }
 

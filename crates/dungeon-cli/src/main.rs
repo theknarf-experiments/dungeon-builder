@@ -1,0 +1,868 @@
+//! Command line client for the dungeon editor's remote protocol.
+//!
+//! Every subcommand maps onto one `editor.*`, `view.*`, `play.*`, `input.*` or
+//! `app.*` JSON-RPC method served by the game (see `crates/game/src/remote`),
+//! so an agent or a script can build a level, poke the UI and grab screenshots
+//! while a person watches or edits in the same window.
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+const CONVENTIONS: &str = "\
+Coordinates:
+  Cells are integer [X Z] tiles of 4 world units on the current floor. Cell (x, z)
+  is centred at world (4x, y, 4z). Floors are 4 units apart: --height 0, 4, 8...
+  or `height --level N`. Prop positions are world units (floats) on the floor.
+  Sides: 0/north = -Z, 1/east = +X, 2/south = +Z, 3/west = -X.
+  Rotations are quarter turns 0-3 (90, 180, 270 also accepted).
+
+Output is JSON on stdout. Failures print {\"error\": ...} on stderr and exit 1.
+Run `dungeon-cli catalog` for prop kinds, wall styles and floor styles.";
+
+#[derive(Parser)]
+#[command(
+    name = "dungeon-cli",
+    version,
+    about = "Drive a running dungeon editor over the Bevy Remote Protocol",
+    after_long_help = CONVENTIONS
+)]
+struct Cli {
+    /// Remote protocol URL of the running game
+    #[arg(
+        long,
+        global = true,
+        env = "DUNGEON_REMOTE_URL",
+        default_value = "http://127.0.0.1:15702"
+    )]
+    url: String,
+    /// Floor elevation (multiple of 4) for cell arguments; defaults to the editor's current floor
+    #[arg(long, global = true)]
+    height: Option<i32>,
+    /// Print results as a single line of JSON
+    #[arg(long, global = true)]
+    compact: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Full state: level, selection, camera, playtest and window
+    State {
+        /// Print only one section: editor, selection, view, playtest or window
+        #[arg(long)]
+        section: Option<String>,
+    },
+    /// Prop kinds, wall styles, floor styles and coordinate conventions
+    Catalog,
+    /// Create or remove rectangular room floor
+    Room {
+        #[command(subcommand)]
+        action: RoomCmd,
+    },
+    /// Add, remove or rotate a one-tile stair to the floor above
+    Stairs {
+        #[command(subcommand)]
+        action: StairsCmd,
+    },
+    /// Set or clear the playtest spawn point
+    Spawn {
+        #[command(subcommand)]
+        action: SpawnCmd,
+    },
+    /// Paint a floor type onto room cells (Stone, Dirt, Wood, Dark wood, Grate, Open grate, Spikes)
+    Floor {
+        /// Floor style name or index
+        style: String,
+        #[command(flatten)]
+        rect: Rect,
+    },
+    /// Replace one wall section with a style (Door, Open window, Grate, Arch, ...)
+    Wall {
+        /// Cell x next to the wall
+        x: i32,
+        /// Cell z next to the wall
+        z: i32,
+        /// Which side of the cell: 0-3 or north/east/south/west
+        side: String,
+        /// Wall style name or index; Plain restores the original wall
+        style: String,
+    },
+    /// Place, move, rotate, remove or check props
+    Prop {
+        #[command(subcommand)]
+        action: PropCmd,
+    },
+    /// Undo the last edit (or several)
+    Undo {
+        /// Number of steps to undo
+        #[arg(default_value_t = 1)]
+        steps: u32,
+    },
+    /// Switch the floor being edited, like the 1-9 keys
+    Height {
+        /// Elevation in world units (multiple of 4)
+        height: Option<i32>,
+        /// Floor number 1-9 instead of an elevation
+        #[arg(long, conflicts_with = "height")]
+        level: Option<i32>,
+    },
+    /// Show every floor instead of only the current one and below, like the H key
+    ShowAll {
+        /// on or off; omit to toggle
+        state: Option<OnOff>,
+    },
+    /// Select floor cells, a wall or a prop so the inspector panels show, like clicking
+    Select {
+        #[command(subcommand)]
+        target: SelectCmd,
+    },
+    /// Export, import or clear the whole level
+    Level {
+        #[command(subcommand)]
+        action: LevelCmd,
+    },
+    /// Editor camera: get, set or reset
+    View {
+        #[command(subcommand)]
+        action: ViewCmd,
+    },
+    /// First-person playtest controls
+    Play {
+        #[command(subcommand)]
+        action: PlayCmd,
+    },
+    /// Inject cursor, mouse and keyboard input to exercise the real UI
+    Input {
+        #[command(subcommand)]
+        action: InputCmd,
+    },
+    /// Current frame number
+    Frame,
+    /// Block until the game has rendered N more frames
+    Wait {
+        frames: u32,
+        /// Give up after this many seconds
+        #[arg(long, default_value_t = 10.)]
+        timeout: f64,
+    },
+    /// Save a screenshot of the editor view (PNG, JPEG, BMP or TGA by extension)
+    Screenshot {
+        /// Output file; relative paths are resolved against the current directory
+        path: PathBuf,
+        /// Frames to wait before capturing so models have loaded
+        #[arg(long, default_value_t = 6)]
+        after: u32,
+        /// Give up after this many seconds
+        #[arg(long, default_value_t = 15.)]
+        timeout: f64,
+    },
+    /// Ask the game to exit
+    Quit,
+    /// Call any remote method directly, including Bevy's built-in world.* methods
+    Raw {
+        /// Method name, for example editor.state or world.query
+        method: String,
+        /// Parameters as a JSON object
+        params: Option<String>,
+    },
+}
+
+#[derive(Args)]
+struct Rect {
+    /// Cell x of one corner
+    x0: i32,
+    /// Cell z of one corner
+    z0: i32,
+    /// Cell x of the opposite corner (defaults to x0)
+    x1: Option<i32>,
+    /// Cell z of the opposite corner (defaults to z0)
+    z1: Option<i32>,
+}
+
+impl Rect {
+    fn params(&self, height: Option<i32>) -> Result<Value, String> {
+        if self.x1.is_some() != self.z1.is_some() {
+            return Err("give both X1 and Z1 for a rectangle, or neither for one cell".into());
+        }
+        let mut p = json!({
+            "start": [self.x0, self.z0],
+            "end": [self.x1.unwrap_or(self.x0), self.z1.unwrap_or(self.z0)],
+        });
+        with_height(&mut p, height);
+        Ok(p)
+    }
+}
+
+#[derive(Subcommand)]
+enum RoomCmd {
+    /// Create room floor over a rectangle of empty cells
+    Create {
+        #[command(flatten)]
+        rect: Rect,
+    },
+    /// Remove room floor inside a rectangle
+    Remove {
+        #[command(flatten)]
+        rect: Rect,
+    },
+}
+
+#[derive(Subcommand)]
+enum StairsCmd {
+    /// Turn a room tile into stairs rising to the floor above
+    Add {
+        x: i32,
+        z: i32,
+        /// Direction of ascent in quarter turns (0 = toward -Z)
+        #[arg(long, default_value_t = 0)]
+        rotation: i32,
+    },
+    /// Turn stairs back into floor
+    Remove { x: i32, z: i32 },
+    /// Rotate stairs (defaults to one quarter turn right)
+    Rotate {
+        x: i32,
+        z: i32,
+        #[arg(long, conflicts_with_all = ["right", "to"])]
+        left: bool,
+        #[arg(long)]
+        right: bool,
+        /// Absolute rotation in quarter turns
+        #[arg(long, conflicts_with = "right")]
+        to: Option<i32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpawnCmd {
+    /// Put the spawn point on a safe room tile
+    Set { x: i32, z: i32 },
+    /// Remove the spawn point
+    Clear,
+}
+
+#[derive(Subcommand)]
+enum PropCmd {
+    /// Place a new prop at a world position on the current floor
+    Place {
+        /// Prop kind, e.g. chest, barrel_large, table_medium (see catalog)
+        kind: String,
+        x: f32,
+        z: f32,
+        #[arg(long, default_value_t = 0)]
+        rotation: i32,
+    },
+    /// Move an existing prop (by index) to a new position
+    Move {
+        index: usize,
+        x: f32,
+        z: f32,
+        /// New rotation in quarter turns; keeps the current one if omitted
+        #[arg(long)]
+        rotation: Option<i32>,
+    },
+    /// Rotate an existing prop (defaults to one quarter turn right)
+    Rotate {
+        index: usize,
+        #[arg(long, conflicts_with_all = ["right", "to"])]
+        left: bool,
+        #[arg(long)]
+        right: bool,
+        #[arg(long, conflicts_with = "right")]
+        to: Option<i32>,
+    },
+    /// Remove a prop by index
+    Remove { index: usize },
+    /// Dry run: report whether a placement would be accepted and why not
+    Check {
+        kind: String,
+        x: f32,
+        z: f32,
+        #[arg(long, default_value_t = 0)]
+        rotation: i32,
+        /// Ignore this existing prop index, as when moving it
+        #[arg(long)]
+        ignore: Option<usize>,
+    },
+    /// Arm free placement of a kind, like choosing a gallery card
+    Pick {
+        kind: String,
+        #[arg(long, default_value_t = 0)]
+        rotation: i32,
+    },
+    /// Cancel placement or prop selection
+    Cancel,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+#[derive(Subcommand)]
+enum SelectCmd {
+    /// Select a rectangle of floor cells
+    Floor {
+        #[command(flatten)]
+        rect: Rect,
+    },
+    /// Select a wall section
+    Wall { x: i32, z: i32, side: String },
+    /// Select a prop by index
+    Prop { index: usize },
+    /// Clear every selection
+    None,
+}
+
+#[derive(Subcommand)]
+enum LevelCmd {
+    /// Write the level as JSON to a file or stdout
+    Export { file: Option<PathBuf> },
+    /// Replace the level with JSON from a file (undoable)
+    Import { file: PathBuf },
+    /// Remove everything (undoable)
+    Clear,
+}
+
+#[derive(Subcommand)]
+enum ViewCmd {
+    /// Camera target, yaw and distance
+    Get,
+    /// Change camera target, yaw (radians) and/or distance
+    Set {
+        #[arg(long, num_args = 3, value_names = ["X", "Y", "Z"])]
+        target: Option<Vec<f32>>,
+        #[arg(long)]
+        yaw: Option<f32>,
+        #[arg(long)]
+        distance: Option<f32>,
+    },
+    /// Back to the default view, like the Home key
+    Reset,
+}
+
+#[derive(Subcommand)]
+enum PlayCmd {
+    /// Enter first-person playtest from the spawn point, like F5
+    Start,
+    /// Return to the editor, like Escape
+    Stop,
+    /// Character position and view
+    State,
+    /// Set the view direction in radians
+    Look {
+        #[arg(long)]
+        yaw: Option<f32>,
+        #[arg(long)]
+        pitch: Option<f32>,
+        /// Add to the current direction instead of replacing it
+        #[arg(long)]
+        relative: bool,
+    },
+    /// Hold movement keys for a number of frames
+    Move {
+        /// forward, back, left, right (several allowed)
+        #[arg(default_value = "forward")]
+        direction: Vec<String>,
+        #[arg(long, default_value_t = 30)]
+        frames: u32,
+        #[arg(long)]
+        sprint: bool,
+        #[arg(long)]
+        jump: bool,
+    },
+    /// Jump, like Space
+    Jump,
+    /// Teleport back to the spawn point, like R
+    Respawn,
+    /// Open or close the door in front of the character, like E
+    Interact,
+}
+
+#[derive(Subcommand)]
+enum InputCmd {
+    /// Move the cursor to window coordinates (moves the real mouse in windowed mode)
+    Cursor { x: f32, y: f32 },
+    /// Click at window coordinates
+    Click {
+        x: f32,
+        y: f32,
+        #[arg(long, default_value = "left")]
+        button: String,
+        /// Frames to hold the button
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+    },
+    /// Press or release a mouse button where the cursor is
+    Mouse {
+        /// press or release
+        action: String,
+        #[arg(long, default_value = "left")]
+        button: String,
+    },
+    /// Tap a key (Bevy KeyCode names or short forms: w, 5, tab, esc, f5, ctrl)
+    Key {
+        key: String,
+        /// Press without releasing
+        #[arg(long, conflicts_with = "release")]
+        hold: bool,
+        /// Release a key pressed earlier
+        #[arg(long)]
+        release: bool,
+        /// Frames to hold a tapped key
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+    },
+    /// Scroll the mouse wheel (positive zooms in)
+    Scroll {
+        y: f32,
+        #[arg(long, default_value_t = 0.)]
+        x: f32,
+    },
+    /// Relative mouse motion, used for looking around in playtest
+    Motion { x: f32, y: f32 },
+}
+
+fn with_height(p: &mut Value, height: Option<i32>) {
+    if let (Some(h), Some(map)) = (height, p.as_object_mut()) {
+        map.insert("height".into(), json!(h));
+    }
+}
+
+fn turn(left: bool, to: Option<i32>) -> Value {
+    match to {
+        Some(rotation) => json!({ "rotation": rotation }),
+        None if left => json!({ "direction": "left" }),
+        None => json!({ "direction": "right" }),
+    }
+}
+
+enum Failure {
+    Usage(String),
+    Transport(String),
+    Rpc(Value),
+    Timeout(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure::Usage(message)
+    }
+}
+
+struct Client {
+    url: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    fn new(url: &str) -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            url: url.to_owned(),
+            agent: config.new_agent(),
+        }
+    }
+
+    fn call(&self, method: &str, params: Value) -> Result<Value, Failure> {
+        let mut request = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
+        if !params.is_null() {
+            request["params"] = params;
+        }
+        let mut response = self
+            .agent
+            .post(&self.url)
+            .send_json(&request)
+            .map_err(|e| {
+                Failure::Transport(format!(
+                    "Cannot reach the game at {}: {e}. Start it with `cargo run` (remote protocol on by default) or `cargo run -- --headless`.",
+                    self.url
+                ))
+            })?;
+        let body: Value = response
+            .body_mut()
+            .read_json()
+            .map_err(|e| Failure::Transport(format!("Bad response from {}: {e}", self.url)))?;
+        if let Some(error) = body.get("error") {
+            return Err(Failure::Rpc(error.clone()));
+        }
+        Ok(body.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn frame(&self) -> Result<u32, Failure> {
+        let frame = self.call("app.frame", Value::Null)?;
+        frame["frame"]
+            .as_u64()
+            .map(|f| f as u32)
+            .ok_or_else(|| Failure::Transport("app.frame returned no frame".into()))
+    }
+
+    fn wait_frames(&self, frames: u32, timeout: f64) -> Result<Value, Failure> {
+        let start = self.frame()?;
+        let target = start.wrapping_add(frames);
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+        loop {
+            let now = self.frame()?;
+            if now.wrapping_sub(start) >= frames {
+                return Ok(json!({ "frame": now, "waited": now.wrapping_sub(start) }));
+            }
+            if Instant::now() > deadline {
+                return Err(Failure::Timeout(format!(
+                    "Game is at frame {now}, still waiting for frame {target}; is it rendering?"
+                )));
+            }
+            sleep(Duration::from_millis(8));
+        }
+    }
+
+    fn screenshot(&self, path: &Path, after: u32, timeout: f64) -> Result<Value, Failure> {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| Failure::Usage(format!("Cannot resolve path: {e}")))?
+                .join(path)
+        };
+        if after > 0 {
+            self.wait_frames(after, timeout)?;
+        }
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| Failure::Usage(format!("Cannot replace {}: {e}", path.display())))?;
+        }
+        let queued = self.call("app.screenshot", json!({ "path": path }))?;
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+        loop {
+            if let Ok(metadata) = std::fs::metadata(&path) {
+                return Ok(json!({
+                    "path": path,
+                    "bytes": metadata.len(),
+                    "frame": queued["frame"],
+                }));
+            }
+            if Instant::now() > deadline {
+                return Err(Failure::Timeout(format!(
+                    "Screenshot {} did not appear; check the game log for render errors",
+                    path.display()
+                )));
+            }
+            sleep(Duration::from_millis(16));
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<Value, Failure> {
+    let client = Client::new(&cli.url);
+    let height = cli.height;
+    let cell = |x: i32, z: i32| {
+        let mut p = json!({ "cell": [x, z] });
+        with_height(&mut p, height);
+        p
+    };
+    let edge = |x: i32, z: i32, side: &str| {
+        let mut p =
+            json!({ "cell": [x, z], "side": side.parse::<u8>().map_or(json!(side), Value::from) });
+        with_height(&mut p, height);
+        p
+    };
+    match cli.command {
+        Command::State { section } => {
+            let state = client.call("editor.state", Value::Null)?;
+            match section {
+                None => Ok(state),
+                Some(name) => state.get(&name).cloned().ok_or_else(|| {
+                    Failure::Usage(format!(
+                        "No section {name}; use editor, selection, view, playtest or window"
+                    ))
+                }),
+            }
+        }
+        Command::Catalog => client.call("editor.catalog", Value::Null),
+        Command::Room { action } => match action {
+            RoomCmd::Create { rect } => client.call("editor.room.create", rect.params(height)?),
+            RoomCmd::Remove { rect } => client.call("editor.room.remove", rect.params(height)?),
+        },
+        Command::Stairs { action } => match action {
+            StairsCmd::Add { x, z, rotation } => {
+                let mut p = cell(x, z);
+                p["rotation"] = json!(rotation);
+                client.call("editor.stairs.add", p)
+            }
+            StairsCmd::Remove { x, z } => client.call("editor.stairs.remove", cell(x, z)),
+            StairsCmd::Rotate { x, z, left, to, .. } => {
+                let mut p = cell(x, z);
+                merge(&mut p, turn(left, to));
+                client.call("editor.stairs.rotate", p)
+            }
+        },
+        Command::Spawn { action } => match action {
+            SpawnCmd::Set { x, z } => client.call("editor.spawn.set", cell(x, z)),
+            SpawnCmd::Clear => client.call("editor.spawn.clear", Value::Null),
+        },
+        Command::Floor { style, rect } => {
+            let mut p = rect.params(height)?;
+            p["style"] = style_value(&style);
+            client.call("editor.floor.paint", p)
+        }
+        Command::Wall { x, z, side, style } => {
+            let mut p = edge(x, z, &side);
+            p["style"] = style_value(&style);
+            client.call("editor.wall.set", p)
+        }
+        Command::Prop { action } => match action {
+            PropCmd::Place {
+                kind,
+                x,
+                z,
+                rotation,
+            } => {
+                let mut p =
+                    json!({ "kind": style_value(&kind), "position": [x, z], "rotation": rotation });
+                with_height(&mut p, height);
+                client.call("editor.prop.place", p)
+            }
+            PropCmd::Move {
+                index,
+                x,
+                z,
+                rotation,
+            } => {
+                let mut p = json!({ "index": index, "position": [x, z], "rotation": rotation });
+                with_height(&mut p, height);
+                client.call("editor.prop.move", p)
+            }
+            PropCmd::Rotate {
+                index, left, to, ..
+            } => {
+                let mut p = json!({ "index": index });
+                merge(&mut p, turn(left, to));
+                client.call("editor.prop.rotate", p)
+            }
+            PropCmd::Remove { index } => {
+                client.call("editor.prop.remove", json!({ "index": index }))
+            }
+            PropCmd::Check {
+                kind,
+                x,
+                z,
+                rotation,
+                ignore,
+            } => {
+                let mut p = json!({ "kind": style_value(&kind), "position": [x, z], "rotation": rotation, "ignore": ignore });
+                with_height(&mut p, height);
+                client.call("editor.prop.check", p)
+            }
+            PropCmd::Pick { kind, rotation } => client.call(
+                "editor.prop.pick",
+                json!({ "kind": style_value(&kind), "rotation": rotation }),
+            ),
+            PropCmd::Cancel => client.call("editor.prop.cancel", Value::Null),
+        },
+        Command::Undo { steps } => {
+            let mut last = Value::Null;
+            for _ in 0..steps.max(1) {
+                last = client.call("editor.undo", Value::Null)?;
+            }
+            Ok(last)
+        }
+        Command::Height { height, level } => match (height, level) {
+            (Some(h), _) => client.call("editor.height.set", json!({ "height": h })),
+            (None, Some(l)) => client.call("editor.height.set", json!({ "level": l })),
+            (None, None) => Err(Failure::Usage("give an elevation or --level N".into())),
+        },
+        Command::ShowAll { state } => client.call(
+            "editor.show_all",
+            json!({ "enabled": state.map(|s| matches!(s, OnOff::On)) }),
+        ),
+        Command::Select { target } => match target {
+            SelectCmd::Floor { rect } => {
+                client.call("editor.select", json!({ "floor": rect.params(height)? }))
+            }
+            SelectCmd::Wall { x, z, side } => {
+                client.call("editor.select", json!({ "wall": edge(x, z, &side) }))
+            }
+            SelectCmd::Prop { index } => client.call("editor.select", json!({ "prop": index })),
+            SelectCmd::None => client.call("editor.select", json!({ "clear": true })),
+        },
+        Command::Level { action } => match action {
+            LevelCmd::Export { file } => {
+                let state = client.call("editor.state", Value::Null)?;
+                let level = state.get("editor").cloned().unwrap_or(Value::Null);
+                match file {
+                    Some(file) => {
+                        let text = serde_json::to_string_pretty(&level).unwrap_or_default();
+                        std::fs::write(&file, text + "\n").map_err(|e| {
+                            Failure::Usage(format!("Cannot write {}: {e}", file.display()))
+                        })?;
+                        Ok(
+                            json!({ "path": file, "rooms": level["rooms"].as_array().map_or(0, Vec::len) }),
+                        )
+                    }
+                    None => Ok(level),
+                }
+            }
+            LevelCmd::Import { file } => {
+                let text = std::fs::read_to_string(&file)
+                    .map_err(|e| Failure::Usage(format!("Cannot read {}: {e}", file.display())))?;
+                let level: Value = serde_json::from_str(&text).map_err(|e| {
+                    Failure::Usage(format!("{} is not valid JSON: {e}", file.display()))
+                })?;
+                client.call("editor.level.import", json!({ "level": level }))
+            }
+            LevelCmd::Clear => client.call("editor.level.clear", Value::Null),
+        },
+        Command::View { action } => match action {
+            ViewCmd::Get => client.call("view.get", Value::Null),
+            ViewCmd::Set {
+                target,
+                yaw,
+                distance,
+            } => client.call(
+                "view.set",
+                json!({ "target": target, "yaw": yaw, "distance": distance }),
+            ),
+            ViewCmd::Reset => client.call("view.reset", Value::Null),
+        },
+        Command::Play { action } => match action {
+            PlayCmd::Start => client.call("play.start", Value::Null),
+            PlayCmd::Stop => client.call("play.stop", Value::Null),
+            PlayCmd::State => client.call("play.state", Value::Null),
+            PlayCmd::Look {
+                yaw,
+                pitch,
+                relative,
+            } => client.call(
+                "play.look",
+                json!({ "yaw": yaw, "pitch": pitch, "relative": relative }),
+            ),
+            PlayCmd::Move {
+                direction,
+                frames,
+                sprint,
+                jump,
+            } => client.call(
+                "play.move",
+                json!({ "direction": direction, "frames": frames, "sprint": sprint, "jump": jump }),
+            ),
+            PlayCmd::Jump => client.call("play.jump", Value::Null),
+            PlayCmd::Respawn => client.call("play.respawn", Value::Null),
+            PlayCmd::Interact => client.call("play.interact", Value::Null),
+        },
+        Command::Input { action } => match action {
+            InputCmd::Cursor { x, y } => client.call("input.cursor", json!({ "x": x, "y": y })),
+            InputCmd::Click {
+                x,
+                y,
+                button,
+                frames,
+            } => client.call(
+                "input.mouse",
+                json!({ "action": "click", "x": x, "y": y, "button": button, "frames": frames }),
+            ),
+            InputCmd::Mouse { action, button } => {
+                client.call("input.mouse", json!({ "action": action, "button": button }))
+            }
+            InputCmd::Key {
+                key,
+                hold,
+                release,
+                frames,
+            } => {
+                let action = if hold {
+                    "press"
+                } else if release {
+                    "release"
+                } else {
+                    "tap"
+                };
+                client.call(
+                    "input.key",
+                    json!({ "key": key, "action": action, "frames": frames }),
+                )
+            }
+            InputCmd::Scroll { y, x } => client.call("input.scroll", json!({ "x": x, "y": y })),
+            InputCmd::Motion { x, y } => client.call("input.motion", json!({ "x": x, "y": y })),
+        },
+        Command::Frame => client.call("app.frame", Value::Null),
+        Command::Wait { frames, timeout } => client.wait_frames(frames, timeout),
+        Command::Screenshot {
+            path,
+            after,
+            timeout,
+        } => client.screenshot(&path, after, timeout),
+        Command::Quit => client.call("app.quit", Value::Null),
+        Command::Raw { method, params } => {
+            let params = match params {
+                Some(text) => serde_json::from_str(&text)
+                    .map_err(|e| Failure::Usage(format!("params is not valid JSON: {e}")))?,
+                None => Value::Null,
+            };
+            client.call(&method, params)
+        }
+    }
+}
+
+/// Names stay strings; digits become indices.
+fn style_value(text: &str) -> Value {
+    text.parse::<u64>()
+        .map_or_else(|_| json!(text), Value::from)
+}
+
+fn merge(target: &mut Value, extra: Value) {
+    if let (Some(target), Value::Object(extra)) = (target.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+}
+
+/// Cells and positions are often negative, so every subcommand accepts `-3` as a value.
+fn allow_negatives(command: clap::Command) -> clap::Command {
+    let command = command.allow_negative_numbers(true);
+    let names: Vec<String> = command
+        .get_subcommands()
+        .map(|c| c.get_name().to_owned())
+        .collect();
+    names.into_iter().fold(command, |command, name| {
+        command.mut_subcommand(name, allow_negatives)
+    })
+}
+
+fn main() -> ExitCode {
+    let matches = allow_negatives(Cli::command()).get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let compact = cli.compact;
+    let print = |value: &Value| {
+        if compact {
+            serde_json::to_string(value).unwrap_or_default()
+        } else {
+            serde_json::to_string_pretty(value).unwrap_or_default()
+        }
+    };
+    match run(cli) {
+        Ok(value) => {
+            println!("{}", print(&value));
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            let error = match failure {
+                Failure::Usage(message) => json!({ "kind": "usage", "message": message }),
+                Failure::Transport(message) => json!({ "kind": "transport", "message": message }),
+                Failure::Timeout(message) => json!({ "kind": "timeout", "message": message }),
+                Failure::Rpc(error) => {
+                    json!({ "kind": "rejected", "code": error["code"], "message": error["message"], "data": error.get("data") })
+                }
+            };
+            eprintln!("{}", print(&json!({ "error": error })));
+            ExitCode::FAILURE
+        }
+    }
+}

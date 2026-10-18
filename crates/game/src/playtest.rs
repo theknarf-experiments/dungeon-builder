@@ -33,9 +33,9 @@ pub struct Playtest {
     pub active: bool,
     pub open_doors: BTreeSet<Edge>,
     pub character: Character,
-    spawn_feet: Vec3,
-    yaw: f32,
-    pitch: f32,
+    pub spawn_feet: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
     jump: bool,
     just_entered: bool,
     pub notice: String,
@@ -56,8 +56,112 @@ impl Default for Playtest {
     }
 }
 #[derive(Default)]
-struct PhysicsEngine {
+pub(crate) struct PhysicsEngine {
     scene: Option<CollisionWorld>,
+}
+
+/// Enter playtesting from the current spawn point. Shared by the F5 key, the
+/// Playtest button and the remote `play.start` method.
+pub fn start(
+    editor: &Editor,
+    view: &View,
+    tool: &mut RoomTool,
+    play: &mut Playtest,
+    engine: &mut PhysicsEngine,
+    cursor: &mut CursorOptions,
+) -> Result<(), String> {
+    let Some(spawn) = editor.spawn else {
+        play.notice = "Select a floor tile and choose Set spawn point before playtesting.".into();
+        return Err(play.notice.clone());
+    };
+    if !editor.valid_spawn(spawn) {
+        play.notice = "The spawn tile is no longer a walkable floor.".into();
+        return Err(play.notice.clone());
+    }
+    match CollisionWorld::from_level(&editor.snapshot(), &BTreeSet::new()).and_then(|scene| {
+        let feet = scene.spawn_position(spawn)?;
+        Ok((scene, feet))
+    }) {
+        Ok((scene, feet)) => {
+            play.spawn_feet = feet;
+            engine.scene = Some(scene);
+            play.active = true;
+            play.open_doors.clear();
+            play.character = Character::at(play.spawn_feet);
+            play.yaw = view.yaw;
+            play.pitch = 0.;
+            play.jump = false;
+            play.just_entered = true;
+            play.notice.clear();
+            tool.selected_floor = None;
+            tool.cancel_props();
+            tool.props_open = false;
+            tool.selected_wall = None;
+            tool.drag = None;
+            cursor.grab_mode = CursorGrabMode::Locked;
+            cursor.visible = false;
+            Ok(())
+        }
+        Err(error) => {
+            play.notice = format!("Playtest could not start: {error}");
+            Err(play.notice.clone())
+        }
+    }
+}
+
+/// Return to the editor, releasing the cursor.
+pub fn stop(play: &mut Playtest, engine: &mut PhysicsEngine, cursor: &mut CursorOptions) {
+    play.active = false;
+    play.open_doors.clear();
+    play.jump = false;
+    engine.scene = None;
+    cursor.grab_mode = CursorGrabMode::None;
+    cursor.visible = true;
+}
+
+/// Put the character back on the spawn tile.
+pub fn respawn(play: &mut Playtest) {
+    play.character = Character::at(play.spawn_feet);
+    play.jump = false;
+}
+
+/// Queue a jump for the next physics step.
+pub fn jump(play: &mut Playtest) {
+    play.jump = true;
+}
+
+/// Open or close the door the character is looking at. Returns the toggled edge.
+pub fn toggle_door(
+    editor: &Editor,
+    play: &mut Playtest,
+    engine: &mut PhysicsEngine,
+) -> Option<Edge> {
+    let origin = play.character.feet + Vec3::Y * EYE_HEIGHT;
+    let forward = Quat::from_euler(EulerRot::YXZ, play.yaw, play.pitch, 0.) * -Vec3::Z;
+    let edge = editor
+        .walls
+        .iter()
+        .filter(|(_, style)| matches!(style, WallStyle::Door | WallStyle::DoorScaffold))
+        .filter_map(|(edge, _)| {
+            walls::edge_distance(origin, forward, *edge)
+                .filter(|d| *d < 3.)
+                .map(|d| (*edge, d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(edge, _)| edge)?;
+    let mut open = play.open_doors.clone();
+    if !open.remove(&edge) {
+        open.insert(edge);
+    }
+    // Do not close a leaf on the player standing in the doorway.
+    let center = edge.center();
+    if !open.contains(&edge) && (play.character.feet - center).with_y(0.).length() < 0.85 {
+        return None;
+    }
+    let scene = CollisionWorld::from_level(&editor.snapshot(), &open).ok()?;
+    engine.scene = Some(scene);
+    play.open_doors = open;
+    Some(edge)
 }
 #[derive(Component)]
 struct PlayButton;
@@ -115,89 +219,33 @@ fn control_mode(
         && window
             .cursor_position()
             .is_some_and(|p| p.x >= window.width() - 200. && p.y >= window.height() - 52.);
-    if play.active
-        && (keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::F5) || !window.focused)
-    {
-        play.active = false;
-        play.open_doors.clear();
-        play.jump = false;
-        engine.scene = None;
-        cursor.grab_mode = CursorGrabMode::None;
-        cursor.visible = true;
+    if play.active && (keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::F5)) {
+        stop(&mut play, &mut engine, cursor);
         return;
     }
     if !play.active && (keys.just_pressed(KeyCode::F5) || clicked_button) {
-        let Some(spawn) = editor.spawn else {
-            play.notice =
-                "Select a floor tile and choose Set spawn point before playtesting.".into();
-            return;
-        };
-        if !editor.valid_spawn(spawn) {
-            play.notice = "The spawn tile is no longer a walkable floor.".into();
-            return;
-        }
-        match CollisionWorld::from_level(&editor.snapshot(), &BTreeSet::new()).and_then(|scene| {
-            let feet = scene.spawn_position(spawn)?;
-            Ok((scene, feet))
-        }) {
-            Ok((scene, feet)) => {
-                play.spawn_feet = feet;
-                engine.scene = Some(scene);
-                play.active = true;
-                play.open_doors.clear();
-                play.character = Character::at(play.spawn_feet);
-                play.yaw = view.yaw;
-                play.pitch = 0.;
-                play.jump = false;
-                play.just_entered = true;
-                play.notice.clear();
-                tool.selected_floor = None;
-                tool.cancel_props();
-                tool.props_open = false;
-                tool.selected_wall = None;
-                tool.drag = None;
-                cursor.grab_mode = CursorGrabMode::Locked;
-                cursor.visible = false;
-            }
-            Err(error) => play.notice = format!("Playtest could not start: {error}"),
-        }
+        let _ = start(&editor, &view, &mut tool, &mut play, &mut engine, cursor);
     }
     if !play.active {
         return;
     }
+    // The cursor is only captured while this window has focus, so a remote-driven
+    // playtest keeps running while the user works in another window.
+    let wanted = if window.focused {
+        CursorGrabMode::Locked
+    } else {
+        CursorGrabMode::None
+    };
+    if cursor.grab_mode != wanted {
+        cursor.grab_mode = wanted;
+        cursor.visible = !window.focused;
+        play.just_entered = true;
+    }
     if keys.just_pressed(KeyCode::KeyR) && editor.spawn.is_some() {
-        play.character = Character::at(play.spawn_feet);
-        play.jump = false;
+        respawn(&mut play);
     }
     if keys.just_pressed(KeyCode::KeyE) {
-        let origin = play.character.feet + Vec3::Y * EYE_HEIGHT;
-        let forward = Quat::from_euler(EulerRot::YXZ, play.yaw, play.pitch, 0.) * -Vec3::Z;
-        let door = editor
-            .walls
-            .iter()
-            .filter(|(_, style)| matches!(style, WallStyle::Door | WallStyle::DoorScaffold))
-            .filter_map(|(edge, _)| {
-                walls::edge_distance(origin, forward, *edge)
-                    .filter(|d| *d < 3.)
-                    .map(|d| (*edge, d))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(edge, _)| edge);
-        if let Some(edge) = door {
-            let mut open = play.open_doors.clone();
-            if !open.remove(&edge) {
-                open.insert(edge);
-            }
-            // Do not close a leaf on the player standing in the doorway.
-            let center = edge.center();
-            if !open.contains(&edge) && (play.character.feet - center).with_y(0.).length() < 0.85 {
-                return;
-            }
-            if let Ok(scene) = CollisionWorld::from_level(&editor.snapshot(), &open) {
-                engine.scene = Some(scene);
-                play.open_doors = open;
-            }
-        }
+        toggle_door(&editor, &mut play, &mut engine);
     }
 }
 
@@ -361,7 +409,8 @@ mod tests {
         app.add_message::<bevy::input::mouse::MouseWheel>();
         app.insert_resource(editor)
             .init_resource::<View>()
-            .init_resource::<RoomTool>();
+            .init_resource::<RoomTool>()
+            .init_resource::<crate::Dirty>();
         app.init_asset::<WorldAsset>();
         app.init_resource::<Assets<Image>>();
         app.init_resource::<Assets<Mesh>>()
@@ -387,6 +436,7 @@ mod tests {
             (
                 crate::navigate,
                 crate::edit,
+                crate::rebuild,
                 crate::floor_visibility,
                 crate::update_wall_highlight,
                 crate::update_floor_highlight,

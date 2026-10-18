@@ -1,0 +1,1554 @@
+//! `editor.*`, `view.*` and `play.*` remote methods. Each one calls the same
+//! `Editor`, `RoomTool` and `playtest` code the mouse and keyboard use, so the
+//! remote path can do exactly what the UI can, no more and no less.
+use super::{
+    Mode, f32_param, hold_keys, i32_param, internal, invalid, normalize, rejected, u32_param,
+    window_json,
+};
+use crate::*;
+use bevy::{
+    diagnostic::FrameCount,
+    remote::{BrpError, BrpResult, RemotePlugin},
+    window::{CursorOptions, PrimaryWindow},
+};
+use playtest::{PhysicsEngine, Playtest};
+use props::Prop;
+use serde_json::{Map, Value, json};
+
+pub(super) fn register(plugin: RemotePlugin) -> RemotePlugin {
+    plugin
+        .with_method_main("editor.state", state)
+        .with_method_main("editor.catalog", catalog)
+        .with_method_main("editor.room.create", room_create)
+        .with_method_main("editor.room.remove", room_remove)
+        .with_method_main("editor.stairs.add", stairs_add)
+        .with_method_main("editor.stairs.remove", stairs_remove)
+        .with_method_main("editor.stairs.rotate", stairs_rotate)
+        .with_method_main("editor.spawn.set", spawn_set)
+        .with_method_main("editor.spawn.clear", spawn_clear)
+        .with_method_main("editor.floor.paint", floor_paint)
+        .with_method_main("editor.wall.set", wall_set)
+        .with_method_main("editor.prop.place", prop_place)
+        .with_method_main("editor.prop.move", prop_move)
+        .with_method_main("editor.prop.rotate", prop_rotate)
+        .with_method_main("editor.prop.remove", prop_remove)
+        .with_method_main("editor.prop.check", prop_check)
+        .with_method_main("editor.prop.pick", prop_pick)
+        .with_method_main("editor.prop.cancel", prop_cancel)
+        .with_method_main("editor.undo", undo)
+        .with_method_main("editor.height.set", height_set)
+        .with_method_main("editor.show_all", show_all)
+        .with_method_main("editor.select", select)
+        .with_method_main("editor.level.import", level_import)
+        .with_method_main("editor.level.clear", level_clear)
+        .with_method_main("view.get", view_get)
+        .with_method_main("view.set", view_set)
+        .with_method_main("view.reset", view_reset)
+        .with_method_main("play.start", play_start)
+        .with_method_main("play.stop", play_stop)
+        .with_method_main("play.state", play_state)
+        .with_method_main("play.look", play_look)
+        .with_method_main("play.move", play_move)
+        .with_method_main("play.jump", play_jump)
+        .with_method_main("play.respawn", play_respawn)
+        .with_method_main("play.interact", play_interact)
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding
+// ---------------------------------------------------------------------------
+
+fn cell_json(cell: Cell) -> Value {
+    json!(cell.0)
+}
+
+fn style_name(style: WallStyle) -> String {
+    format!("{style:?}")
+}
+
+/// Every wall edge is reported both as its canonical vertex/axis and as the
+/// cell/side pair that produces it through `Edge::side`.
+fn edge_json(edge: Edge, style: WallStyle) -> Value {
+    let side = if edge.axis == 0 { 0 } else { 3 };
+    json!({
+        "vertex": cell_json(edge.vertex),
+        "axis": edge.axis,
+        "cell": cell_json(edge.vertex),
+        "side": side,
+        "style": style_name(style),
+        "label": style.label(),
+        "center": edge.center().to_array(),
+    })
+}
+
+fn stair_json(stair: &Stair) -> Value {
+    json!({
+        "base": cell_json(stair.base),
+        "rotation": stair.rotation,
+        "opening": cell_json(stair.opening()),
+        "required_cells": stair.required_cells().iter().map(|c| cell_json(*c)).collect::<Vec<_>>(),
+    })
+}
+
+fn prop_json(index: Option<usize>, prop: &Prop) -> Value {
+    let (asset, label) = props::TYPES[prop.kind];
+    json!({
+        "index": index,
+        "kind": asset,
+        "label": label,
+        "position": prop.position,
+        "rotation": prop.rotation,
+        "bounds": prop.bounds().map(|(min, max)| json!({ "min": min.to_array(), "max": max.to_array() })),
+    })
+}
+
+fn selection_json(selection: FloorSelection) -> Value {
+    json!({ "start": cell_json(selection.start), "end": cell_json(selection.end) })
+}
+
+fn level_json(editor: &Editor) -> Value {
+    let edges = rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs);
+    json!({
+        "height": editor.height,
+        "status": editor.status,
+        "undo_depth": editor.undo.len(),
+        "spawn": editor.spawn.map(cell_json),
+        "rooms": editor.rooms.iter().map(|c| cell_json(*c)).collect::<Vec<_>>(),
+        "regions": editor
+            .regions
+            .iter()
+            .map(|r| r.iter().map(|c| cell_json(*c)).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        "stairs": editor.stairs.iter().map(stair_json).collect::<Vec<_>>(),
+        "floors": editor
+            .floors
+            .iter()
+            .map(|(cell, patch)| json!({ "cell": cell_json(*cell), "style": floors::STYLES[patch.style].label }))
+            .collect::<Vec<_>>(),
+        "walls": edges
+            .iter()
+            .map(|e| edge_json(*e, editor.walls.get(e).copied().unwrap_or(WallStyle::Plain)))
+            .collect::<Vec<_>>(),
+        "props": editor
+            .props
+            .iter()
+            .enumerate()
+            .map(|(i, p)| prop_json(Some(i), p))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn tool_json(tool: &RoomTool, editor: &Editor) -> Value {
+    json!({
+        "floor": tool.selected_floor.map(selection_json),
+        "wall": tool.selected_wall.map(|e| {
+            edge_json(e, editor.walls.get(&e).copied().unwrap_or(WallStyle::Plain))
+        }),
+        "hovered_wall": tool.hovered_wall.map(|e| {
+            edge_json(e, editor.walls.get(&e).copied().unwrap_or(WallStyle::Plain))
+        }),
+        "prop": tool.selected_prop,
+        "placing": tool.placing_prop.map(|k| props::TYPES[k].0),
+        "placing_rotation": tool.prop_rotation,
+        "moving": tool.moving_prop,
+        "preview": tool.prop_preview.as_ref().map(|p| prop_json(None, p)),
+        "dragging": tool.drag.map(|d| selection_json(d.selection)),
+        "gallery_open": tool.props_open,
+        "show_all": tool.show_all,
+        "wall_page": tool.wall_page,
+    })
+}
+
+fn view_json(view: &View) -> Value {
+    json!({ "target": view.target.to_array(), "yaw": view.yaw, "distance": view.distance })
+}
+
+fn play_json(play: &Playtest) -> Value {
+    json!({
+        "active": play.active,
+        "feet": play.character.feet.to_array(),
+        "yaw": play.yaw,
+        "pitch": play.pitch,
+        "open_doors": play
+            .open_doors
+            .iter()
+            .map(|e| edge_json(*e, WallStyle::Door))
+            .collect::<Vec<_>>(),
+        "notice": play.notice,
+    })
+}
+
+/// Standard reply for a successful mutation, merged with method specific fields.
+fn done(editor: &Editor, extra: Value) -> BrpResult {
+    let mut out = Map::new();
+    out.insert("changed".into(), json!(true));
+    out.insert("status".into(), json!(editor.status));
+    out.insert("undo_depth".into(), json!(editor.undo.len()));
+    if let Value::Object(extra) = extra {
+        out.extend(extra);
+    }
+    Ok(Value::Object(out))
+}
+
+/// Drop tool state that no longer points at anything after a remote edit, without
+/// disturbing a selection the user still has.
+fn settle_tool(tool: &mut RoomTool, editor: &Editor) {
+    if tool.selected_prop.is_some_and(|i| i >= editor.props.len()) {
+        tool.selected_prop = None;
+    }
+    if tool.moving_prop.is_some_and(|i| i >= editor.props.len()) {
+        tool.cancel_props();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parameter decoding
+// ---------------------------------------------------------------------------
+
+fn params(params: Option<Value>) -> Value {
+    match params {
+        Some(Value::Object(map)) => Value::Object(map),
+        _ => json!({}),
+    }
+}
+
+fn number(v: &Value, what: &str) -> Result<f64, BrpError> {
+    v.as_f64()
+        .ok_or_else(|| invalid(format!("{what} must be a number")))
+}
+
+fn integer(v: &Value, what: &str) -> Result<i32, BrpError> {
+    let n = number(v, what)?;
+    if n.fract() != 0. || n.abs() > i32::MAX as f64 {
+        return Err(invalid(format!("{what} must be an integer")));
+    }
+    Ok(n as i32)
+}
+
+/// A cell is `[x, z]` on the given floor, `[x, y, z]`, or `{x, y?, z}`.
+fn cell_value(v: &Value, height: i32) -> Result<Cell, BrpError> {
+    let cell = match v {
+        Value::Array(items) if items.len() == 2 => Cell([
+            integer(&items[0], "cell x")?,
+            height,
+            integer(&items[1], "cell z")?,
+        ]),
+        Value::Array(items) if items.len() == 3 => Cell([
+            integer(&items[0], "cell x")?,
+            integer(&items[1], "cell y")?,
+            integer(&items[2], "cell z")?,
+        ]),
+        Value::Object(map) => Cell([
+            integer(
+                map.get("x").ok_or_else(|| invalid("cell needs x"))?,
+                "cell x",
+            )?,
+            match map.get("y") {
+                Some(y) => integer(y, "cell y")?,
+                None => height,
+            },
+            integer(
+                map.get("z").ok_or_else(|| invalid("cell needs z"))?,
+                "cell z",
+            )?,
+        ]),
+        _ => return Err(invalid("cell must be [x, z], [x, y, z] or {x, y, z}")),
+    };
+    if !cell.in_bounds() {
+        return Err(invalid(format!(
+            "cell {:?} is outside level bounds",
+            cell.0
+        )));
+    }
+    Ok(cell)
+}
+
+fn cell_param(p: &Value, key: &str, height: i32) -> Result<Option<Cell>, BrpError> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => cell_value(v, height).map(Some),
+    }
+}
+
+fn required_cell(p: &Value, key: &str, height: i32) -> Result<Cell, BrpError> {
+    cell_param(p, key, height)?.ok_or_else(|| invalid(format!("{key} is required")))
+}
+
+/// Default floor for 2-component cells: an explicit `height`, else the editor's.
+fn height_param(p: &Value, editor: &Editor) -> Result<i32, BrpError> {
+    let height = i32_param(p, "height")?.unwrap_or(editor.height);
+    if height.rem_euclid(4) != 0 {
+        return Err(invalid("height must be a multiple of 4"));
+    }
+    Ok(height)
+}
+
+/// `{cell}` for one tile or `{start, end}` for a rectangle (`end` defaults to `start`).
+fn selection_param(p: &Value, height: i32) -> Result<FloorSelection, BrpError> {
+    let start = match cell_param(p, "cell", height)? {
+        Some(cell) => cell,
+        None => required_cell(p, "start", height)?,
+    };
+    let end = cell_param(p, "end", height)?.unwrap_or(start);
+    let selection = FloorSelection { start, end };
+    if selection.cells().is_none() {
+        return Err(invalid(
+            "rectangle must stay on one floor and cover at most 4096 cells",
+        ));
+    }
+    Ok(selection)
+}
+
+fn side_value(v: &Value) -> Result<u8, BrpError> {
+    if let Some(n) = v.as_u64() {
+        return u8::try_from(n)
+            .ok()
+            .filter(|s| *s < 4)
+            .ok_or_else(|| invalid("side must be 0 (-Z), 1 (+X), 2 (+Z) or 3 (-X)"));
+    }
+    match v.as_str().map(normalize).as_deref() {
+        Some("0" | "n" | "north" | "z" | "minusz") => Ok(0),
+        Some("1" | "e" | "east" | "plusx") => Ok(1),
+        Some("2" | "s" | "south" | "plusz") => Ok(2),
+        Some("3" | "w" | "west" | "minusx") => Ok(3),
+        _ => Err(invalid(
+            "side must be 0-3 or north/east/south/west (0 = -Z, 1 = +X, 2 = +Z, 3 = -X)",
+        )),
+    }
+}
+
+/// `{edge: {vertex, axis}}`, `{vertex, axis}` or `{cell, side}`.
+fn edge_param(p: &Value, height: i32) -> Result<Edge, BrpError> {
+    let source = p.get("edge").unwrap_or(p);
+    if let Some(vertex) = source.get("vertex") {
+        let axis = source
+            .get("axis")
+            .and_then(Value::as_u64)
+            .filter(|a| *a < 2)
+            .ok_or_else(|| invalid("axis must be 0 (along X) or 1 (along Z)"))?;
+        return Ok(Edge {
+            vertex: cell_value(vertex, height)?,
+            axis: axis as u8,
+        });
+    }
+    let cell = required_cell(source, "cell", height)?;
+    let side = side_value(
+        source
+            .get("side")
+            .ok_or_else(|| invalid("side is required"))?,
+    )?;
+    Ok(Edge::side(cell, side))
+}
+
+/// `[x, z]` on the given floor or `[x, y, z]`, in world units.
+fn position_param(p: &Value, key: &str, height: i32) -> Result<Option<[f32; 3]>, BrpError> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let position = match v {
+        Value::Array(items) if items.len() == 2 => [
+            number(&items[0], "position x")? as f32,
+            height as f32,
+            number(&items[1], "position z")? as f32,
+        ],
+        Value::Array(items) if items.len() == 3 => [
+            number(&items[0], "position x")? as f32,
+            number(&items[1], "position y")? as f32,
+            number(&items[2], "position z")? as f32,
+        ],
+        _ => return Err(invalid(format!("{key} must be [x, z] or [x, y, z]"))),
+    };
+    if !Vec3::from_array(position).is_finite() {
+        return Err(invalid(format!("{key} must be finite")));
+    }
+    Ok(Some(position))
+}
+
+/// Quarter turns 0-3; 90, 180 and 270 degrees are accepted too.
+fn rotation_param(p: &Value, key: &str) -> Result<Option<u8>, BrpError> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = integer(v, key)?;
+            match n {
+                0..=3 => Ok(Some(n as u8)),
+                90 | 180 | 270 => Ok(Some((n / 90) as u8)),
+                _ => Err(invalid(format!("{key} must be 0-3 quarter turns"))),
+            }
+        }
+    }
+}
+
+/// `direction: left|right` as a signed quarter turn.
+fn direction_param(p: &Value) -> Result<Option<u8>, BrpError> {
+    match p.get("direction").and_then(Value::as_str).map(normalize) {
+        None => Ok(None),
+        Some(d) if matches!(d.as_str(), "right" | "cw" | "clockwise") => Ok(Some(1)),
+        Some(d) if matches!(d.as_str(), "left" | "ccw" | "counterclockwise") => Ok(Some(3)),
+        Some(other) => Err(invalid(format!(
+            "direction must be left or right, not {other}"
+        ))),
+    }
+}
+
+fn wall_style_value(v: &Value) -> Result<WallStyle, BrpError> {
+    if let Some(i) = v.as_u64() {
+        return WallStyle::ALL
+            .get(i as usize)
+            .copied()
+            .ok_or_else(|| invalid("wall style index out of range"));
+    }
+    let name = v
+        .as_str()
+        .ok_or_else(|| invalid("style must be a name or index"))?;
+    let wanted = normalize(name);
+    WallStyle::ALL
+        .into_iter()
+        .find(|s| {
+            normalize(&style_name(*s)) == wanted
+                || normalize(s.label()) == wanted
+                || normalize(s.asset()) == wanted
+        })
+        .ok_or_else(|| invalid(format!("Unknown wall style {name}; see editor.catalog")))
+}
+
+fn floor_style_value(v: &Value) -> Result<usize, BrpError> {
+    if let Some(i) = v.as_u64() {
+        return ((i as usize) < floors::STYLES.len())
+            .then_some(i as usize)
+            .ok_or_else(|| invalid("floor style index out of range"));
+    }
+    let name = v
+        .as_str()
+        .ok_or_else(|| invalid("style must be a name or index"))?;
+    let wanted = normalize(name);
+    floors::STYLES
+        .iter()
+        .position(|s| normalize(s.label) == wanted)
+        .ok_or_else(|| invalid(format!("Unknown floor style {name}; see editor.catalog")))
+}
+
+fn prop_kind_value(v: &Value) -> Result<usize, BrpError> {
+    if let Some(i) = v.as_u64() {
+        return ((i as usize) < props::TYPES.len())
+            .then_some(i as usize)
+            .ok_or_else(|| invalid("prop kind index out of range"));
+    }
+    let name = v
+        .as_str()
+        .ok_or_else(|| invalid("kind must be a name or index"))?;
+    let wanted = normalize(name);
+    props::TYPES
+        .iter()
+        .position(|(asset, label)| normalize(asset) == wanted || normalize(label) == wanted)
+        .ok_or_else(|| invalid(format!("Unknown prop kind {name}; see editor.catalog")))
+}
+
+fn required<'a>(p: &'a Value, key: &str) -> Result<&'a Value, BrpError> {
+    p.get(key)
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| invalid(format!("{key} is required")))
+}
+
+fn prop_index(p: &Value, editor: &Editor) -> Result<usize, BrpError> {
+    let index = required(p, "index")?
+        .as_u64()
+        .ok_or_else(|| invalid("index must be a non-negative integer"))? as usize;
+    if index >= editor.props.len() {
+        return Err(invalid(format!(
+            "index {index} out of range; the level has {} props",
+            editor.props.len()
+        )));
+    }
+    Ok(index)
+}
+
+// ---------------------------------------------------------------------------
+// Inspection
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn state(
+    _: In<Option<Value>>,
+    editor: Res<Editor>,
+    tool: Res<RoomTool>,
+    view: Res<View>,
+    play: Res<Playtest>,
+    mode: Res<Mode>,
+    frame: Res<FrameCount>,
+    window: Query<&Window, With<PrimaryWindow>>,
+) -> BrpResult {
+    Ok(json!({
+        "frame": frame.0,
+        "headless": mode.headless,
+        "window": window.single().ok().map(window_json),
+        "editor": level_json(&editor),
+        "selection": tool_json(&tool, &editor),
+        "view": view_json(&view),
+        "playtest": play_json(&play),
+    }))
+}
+
+fn catalog(_: In<Option<Value>>) -> BrpResult {
+    Ok(json!({
+        "tile_size": TILE,
+        "floor_step": 4,
+        "max_cells_per_edit": rooms::MAX_DRAG_CELLS,
+        "coordinates": "Cells are [x, z] integers on the current floor or [x, y, z]; cell [x, y, z] is centred at world (4x, y, 4z). Floors are y = 0, 4, 8, ... Rotation is 0-3 quarter turns about Y.",
+        "sides": { "0": "-Z (north)", "1": "+X (east)", "2": "+Z (south)", "3": "-X (west)" },
+        "props": props::TYPES.iter().enumerate().map(|(i, (asset, label))| {
+            let prop = Prop { kind: i, position: [0., 0., 0.], rotation: 0 };
+            json!({
+                "index": i,
+                "kind": asset,
+                "label": label,
+                "size": prop.bounds().map(|(min, max)| (max - min).to_array()),
+            })
+        }).collect::<Vec<_>>(),
+        "wall_styles": WallStyle::ALL.iter().enumerate().map(|(i, s)| json!({
+            "index": i, "name": style_name(*s), "label": s.label(), "asset": s.asset(),
+        })).collect::<Vec<_>>(),
+        "floor_styles": floors::STYLES.iter().enumerate().map(|(i, s)| json!({
+            "index": i, "label": s.label, "safe_spawn": s.safe_spawn,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Rooms, stairs, spawn, floors, walls
+// ---------------------------------------------------------------------------
+
+fn room_create(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let selection = selection_param(&p, height_param(&p, &editor)?)?;
+    let (total, occupied) = selection
+        .counts(&editor.rooms)
+        .ok_or_else(|| rejected("Rectangle is too large or outside level bounds"))?;
+    if occupied > 0 {
+        return Err(rejected(format!(
+            "{occupied} of {total} cells are already room floor; remove them first or choose a clear rectangle"
+        )));
+    }
+    let mut cells = editor.rooms.clone();
+    let mut regions = editor.regions.clone();
+    rooms::edit_room(
+        &mut cells,
+        &mut regions,
+        selection.start,
+        selection.end,
+        false,
+    )
+    .map_err(rejected)?;
+    if !editor.apply_floor_action(selection, FloorAction::Create) {
+        return Err(rejected("Room could not be created"));
+    }
+    editor.status = format!("Created room: {total} cells");
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    done(
+        &editor,
+        json!({ "cells": total, "selection": selection_json(selection) }),
+    )
+}
+
+fn room_remove(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let selection = selection_param(&p, height_param(&p, &editor)?)?;
+    let (_, occupied) = selection
+        .counts(&editor.rooms)
+        .ok_or_else(|| rejected("Rectangle is too large or outside level bounds"))?;
+    if occupied == 0 {
+        return Err(rejected("No room cells inside that rectangle"));
+    }
+    if !editor.apply_floor_action(selection, FloorAction::Remove) {
+        return Err(rejected("Cells could not be removed"));
+    }
+    editor.status = format!("Removed {occupied} cells");
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    done(&editor, json!({ "cells": occupied }))
+}
+
+fn stairs_add(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let cell = required_cell(&p, "cell", height_param(&p, &editor)?)?;
+    let rotation = rotation_param(&p, "rotation")?.unwrap_or(0);
+    let selection = FloorSelection {
+        start: cell,
+        end: cell,
+    };
+    if editor.selected_stair(selection).is_some() {
+        return Err(rejected(
+            "Stairs already exist here; use stairs.rotate or stairs.remove",
+        ));
+    }
+    let stair = Stair {
+        base: cell,
+        rotation,
+    };
+    let plan = editor
+        .plan_stair_change(selection, Some(stair))
+        .map_err(rejected)?;
+    editor.remember();
+    editor.restore(plan);
+    editor.status = format!("Stairs added at {:?}", cell.0);
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    done(&editor, json!({ "stair": stair_json(&stair) }))
+}
+
+fn stairs_remove(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let cell = required_cell(&p, "cell", height_param(&p, &editor)?)?;
+    let selection = FloorSelection {
+        start: cell,
+        end: cell,
+    };
+    if editor.selected_stair(selection).is_none() {
+        return Err(rejected("No stairs at that cell"));
+    }
+    editor
+        .plan_stair_action(selection, FloorAction::Floor)
+        .map_err(rejected)?;
+    if !editor.apply_floor_action(selection, FloorAction::Floor) {
+        return Err(rejected("Stairs could not be removed"));
+    }
+    editor.status = "Stairs turned back into floor".into();
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    done(&editor, json!({}))
+}
+
+fn stairs_rotate(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let cell = required_cell(&p, "cell", height_param(&p, &editor)?)?;
+    let selection = FloorSelection {
+        start: cell,
+        end: cell,
+    };
+    let current = editor
+        .selected_stair(selection)
+        .ok_or_else(|| rejected("No stairs at that cell"))?;
+    let rotation = match (rotation_param(&p, "rotation")?, direction_param(&p)?) {
+        (Some(absolute), _) => absolute,
+        (None, Some(turn)) => (current.rotation + turn) % 4,
+        (None, None) => (current.rotation + 1) % 4,
+    };
+    if rotation == current.rotation {
+        return Err(rejected("Stairs already face that way"));
+    }
+    let stair = Stair {
+        rotation,
+        ..current
+    };
+    let plan = editor
+        .plan_stair_change(selection, Some(stair))
+        .map_err(rejected)?;
+    editor.remember();
+    editor.restore(plan);
+    editor.status = format!("Stairs rotated to {} degrees", rotation as u32 * 90);
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    done(&editor, json!({ "stair": stair_json(&stair) }))
+}
+
+fn spawn_set(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let cell = required_cell(&p, "cell", height_param(&p, &editor)?)?;
+    if !editor.rooms.contains(&cell) {
+        return Err(rejected("Not a room cell"));
+    }
+    if !editor.valid_spawn(cell) {
+        return Err(rejected(
+            "Cell is not a safe spawn point: it has stairs, a prop or an unsafe floor type",
+        ));
+    }
+    if editor.spawn == Some(cell) {
+        return Err(rejected("Spawn point is already there"));
+    }
+    let selection = FloorSelection {
+        start: cell,
+        end: cell,
+    };
+    if !editor.apply_floor_action(selection, FloorAction::Spawn) {
+        return Err(rejected("Spawn point could not be set"));
+    }
+    editor.status = format!("Spawn point set at {:?}", cell.0);
+    dirty.0 = true;
+    done(&editor, json!({ "spawn": cell_json(cell) }))
+}
+
+fn spawn_clear(
+    _: In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let spawn = editor
+        .spawn
+        .ok_or_else(|| rejected("No spawn point is set"))?;
+    let selection = FloorSelection {
+        start: spawn,
+        end: spawn,
+    };
+    if !editor.apply_floor_action(selection, FloorAction::ClearSpawn) {
+        return Err(rejected("Spawn point could not be cleared"));
+    }
+    editor.status = "Spawn point removed".into();
+    dirty.0 = true;
+    done(&editor, json!({}))
+}
+
+fn floor_paint(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let selection = selection_param(&p, height_param(&p, &editor)?)?;
+    let style = floor_style_value(required(&p, "style")?)?;
+    floors::paint(&editor.snapshot(), selection, style).map_err(rejected)?;
+    if !editor.paint_floor(selection, style) {
+        return Err(rejected("Floor already has that type"));
+    }
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    done(
+        &editor,
+        json!({ "style": floors::STYLES[style].label, "selection": selection_json(selection) }),
+    )
+}
+
+fn wall_set(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let edge = edge_param(&p, height_param(&p, &editor)?)?;
+    let style = wall_style_value(required(&p, "style")?)?;
+    if !rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs).contains(&edge) {
+        return Err(rejected(
+            "No wall at that edge; editor.state lists every wall edge",
+        ));
+    }
+    if !editor.convert_wall(edge, style) {
+        return Err(rejected("Wall already has that style"));
+    }
+    dirty.0 = true;
+    done(&editor, json!({ "wall": edge_json(edge, style) }))
+}
+
+// ---------------------------------------------------------------------------
+// Props
+// ---------------------------------------------------------------------------
+
+fn prop_place(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let height = height_param(&p, &editor)?;
+    let prop = Prop {
+        kind: prop_kind_value(required(&p, "kind")?)?,
+        position: position_param(&p, "position", height)?
+            .ok_or_else(|| invalid("position is required"))?,
+        rotation: rotation_param(&p, "rotation")?.unwrap_or(0),
+    };
+    props::validate(&editor.snapshot(), &prop, None).map_err(rejected)?;
+    if !editor.place_prop(prop.clone(), None) {
+        return Err(rejected("Prop could not be placed"));
+    }
+    let index = editor.props.len() - 1;
+    editor.status = format!("Placed {}", props::TYPES[prop.kind].1);
+    dirty.0 = true;
+    done(
+        &editor,
+        json!({ "index": index, "prop": prop_json(Some(index), &prop) }),
+    )
+}
+
+fn reposition(
+    p: &Value,
+    editor: &mut Editor,
+    tool: &mut RoomTool,
+    dirty: &mut Dirty,
+    default_turn: Option<u8>,
+) -> BrpResult {
+    let index = prop_index(p, editor)?;
+    let height = height_param(p, editor)?;
+    let current = editor.props[index].clone();
+    let mut prop = current.clone();
+    if let Some(position) = position_param(p, "position", height)? {
+        prop.position = position;
+    }
+    prop.rotation = match (rotation_param(p, "rotation")?, direction_param(p)?) {
+        (Some(absolute), _) => absolute,
+        (None, Some(turn)) => (prop.rotation + turn) % 4,
+        (None, None) => (prop.rotation + default_turn.unwrap_or(0)) % 4,
+    };
+    if prop == current {
+        return Err(rejected("Prop is already there"));
+    }
+    props::validate(&editor.snapshot(), &prop, Some(index)).map_err(rejected)?;
+    if !editor.place_prop(prop.clone(), Some(index)) {
+        return Err(rejected("Prop could not be moved"));
+    }
+    editor.status = format!("Moved {}", props::TYPES[prop.kind].1);
+    settle_tool(tool, editor);
+    dirty.0 = true;
+    done(
+        editor,
+        json!({ "index": index, "prop": prop_json(Some(index), &prop) }),
+    )
+}
+
+fn prop_move(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    reposition(&params(params_in), &mut editor, &mut tool, &mut dirty, None)
+}
+
+fn prop_rotate(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    reposition(
+        &params(params_in),
+        &mut editor,
+        &mut tool,
+        &mut dirty,
+        Some(1),
+    )
+}
+
+fn prop_remove(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let index = prop_index(&p, &editor)?;
+    let label = props::TYPES[editor.props[index].kind].1;
+    if !editor.remove_prop(index) {
+        return Err(rejected("Prop could not be removed"));
+    }
+    editor.status = format!("Removed {label}");
+    if tool.selected_prop == Some(index) || tool.moving_prop == Some(index) {
+        tool.cancel_props();
+    }
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    done(&editor, json!({ "index": index }))
+}
+
+/// Dry run: would this prop be accepted, and if not, why?
+fn prop_check(In(params_in): In<Option<Value>>, editor: Res<Editor>) -> BrpResult {
+    let p = params(params_in);
+    let height = height_param(&p, &editor)?;
+    let prop = Prop {
+        kind: prop_kind_value(required(&p, "kind")?)?,
+        position: position_param(&p, "position", height)?
+            .ok_or_else(|| invalid("position is required"))?,
+        rotation: rotation_param(&p, "rotation")?.unwrap_or(0),
+    };
+    let ignore = match p.get("ignore") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(prop_index(&json!({ "index": p["ignore"] }), &editor)?),
+    };
+    let result = props::validate(&editor.snapshot(), &prop, ignore);
+    Ok(json!({
+        "valid": result.is_ok(),
+        "reason": result.err(),
+        "prop": prop_json(None, &prop),
+    }))
+}
+
+/// Arm free placement exactly as choosing a gallery card does.
+fn prop_pick(
+    In(params_in): In<Option<Value>>,
+    editor: Res<Editor>,
+    mut tool: ResMut<RoomTool>,
+) -> BrpResult {
+    let p = params(params_in);
+    let kind = prop_kind_value(required(&p, "kind")?)?;
+    tool.cancel_props();
+    tool.placing_prop = Some(kind);
+    tool.prop_rotation = rotation_param(&p, "rotation")?.unwrap_or(0);
+    tool.selected_floor = None;
+    tool.selected_wall = None;
+    tool.drag = None;
+    Ok(tool_json(&tool, &editor))
+}
+
+fn prop_cancel(_: In<Option<Value>>, editor: Res<Editor>, mut tool: ResMut<RoomTool>) -> BrpResult {
+    tool.cancel_props();
+    Ok(tool_json(&tool, &editor))
+}
+
+// ---------------------------------------------------------------------------
+// Editor state
+// ---------------------------------------------------------------------------
+
+fn undo(
+    _: In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let snapshot = editor
+        .undo
+        .pop()
+        .ok_or_else(|| rejected("Nothing to undo"))?;
+    editor.restore(snapshot);
+    tool.cancel_props();
+    tool.drag = None;
+    editor.status = "Undone".into();
+    dirty.0 = true;
+    done(&editor, json!({}))
+}
+
+fn height_set(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+) -> BrpResult {
+    let p = params(params_in);
+    let height = match (i32_param(&p, "height")?, i32_param(&p, "level")?) {
+        (Some(height), _) => height,
+        (None, Some(level)) if (1..=9).contains(&level) => (level - 1) * 4,
+        (None, Some(_)) => return Err(invalid("level must be 1-9")),
+        (None, None) => return Err(invalid("height or level is required")),
+    };
+    if height.rem_euclid(4) != 0 || height.abs() > 2000 {
+        return Err(invalid(
+            "height must be a multiple of 4 within level bounds",
+        ));
+    }
+    editor.height = height;
+    tool.drag = None;
+    tool.selected_wall = None;
+    tool.selected_floor = None;
+    tool.cancel_props();
+    Ok(json!({ "height": height, "level": height / 4 + 1 }))
+}
+
+fn show_all(
+    In(params_in): In<Option<Value>>,
+    editor: Res<Editor>,
+    mut tool: ResMut<RoomTool>,
+) -> BrpResult {
+    let p = params(params_in);
+    tool.show_all = match p.get("enabled") {
+        None | Some(Value::Null) => !tool.show_all,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("enabled must be a boolean"))?,
+    };
+    Ok(tool_json(&tool, &editor))
+}
+
+/// Mirror a click: select a floor rectangle, a wall edge or a prop, or clear.
+fn select(
+    In(params_in): In<Option<Value>>,
+    editor: Res<Editor>,
+    mut tool: ResMut<RoomTool>,
+) -> BrpResult {
+    let p = params(params_in);
+    let height = height_param(&p, &editor)?;
+    if let Some(floor) = p.get("floor").filter(|v| !v.is_null()) {
+        let selection = selection_param(floor, height)?;
+        tool.drag = None;
+        tool.selected_wall = None;
+        tool.cancel_props();
+        tool.selected_floor = Some(selection);
+    } else if let Some(wall) = p.get("wall").filter(|v| !v.is_null()) {
+        let edge = edge_param(wall, height)?;
+        if !rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs).contains(&edge) {
+            return Err(rejected("No wall at that edge"));
+        }
+        let current = editor.walls.get(&edge).copied().unwrap_or(WallStyle::Plain);
+        tool.drag = None;
+        tool.selected_floor = None;
+        tool.cancel_props();
+        tool.selected_wall = Some(edge);
+        tool.wall_page = WallStyle::ALL
+            .iter()
+            .position(|s| *s == current)
+            .unwrap_or(0)
+            / OPTIONS_PER_PAGE;
+    } else if let Some(prop) = p.get("prop").filter(|v| !v.is_null()) {
+        let index = prop_index(&json!({ "index": prop }), &editor)?;
+        tool.drag = None;
+        tool.selected_floor = None;
+        tool.selected_wall = None;
+        tool.cancel_props();
+        tool.selected_prop = Some(index);
+    } else {
+        tool.drag = None;
+        tool.selected_wall = None;
+        tool.selected_floor = None;
+        tool.cancel_props();
+    }
+    Ok(tool_json(&tool, &editor))
+}
+
+/// Decode and validate a whole level in the `editor.state` format.
+fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
+    let list = |key: &str| -> Result<Vec<Value>, BrpError> {
+        match v.get(key) {
+            None | Some(Value::Null) => Ok(vec![]),
+            Some(Value::Array(items)) => Ok(items.clone()),
+            Some(_) => Err(invalid(format!("{key} must be an array"))),
+        }
+    };
+    let mut rooms = BTreeSet::new();
+    for item in list("rooms")? {
+        rooms.insert(cell_value(&item, 0)?);
+    }
+    let mut regions: rooms::Regions = vec![];
+    for region in list("regions")? {
+        let Value::Array(items) = region else {
+            return Err(invalid("regions must be arrays of cells"));
+        };
+        let mut cells = BTreeSet::new();
+        for item in items {
+            cells.insert(cell_value(&item, 0)?);
+        }
+        if !cells.is_empty() {
+            regions.push(cells);
+        }
+    }
+    if !regions.is_empty() {
+        let mut seen = BTreeSet::new();
+        let partition = regions
+            .iter()
+            .all(|r| r.iter().all(|c| rooms.contains(c) && seen.insert(*c)))
+            && seen == rooms;
+        if !partition {
+            return Err(invalid(
+                "regions must split the room cells into disjoint groups covering every cell",
+            ));
+        }
+    }
+    let mut cells = rooms.clone();
+    let mut stairs = BTreeSet::new();
+    for item in list("stairs")? {
+        let stair = Stair {
+            base: required_cell(&item, "base", 0)?,
+            rotation: rotation_param(&item, "rotation")?.unwrap_or(0),
+        };
+        rooms::add_stair(&mut cells, &mut stairs, stair, &mut regions)
+            .map_err(|e| invalid(format!("stair at {:?}: {e}", stair.base.0)))?;
+    }
+    if cells != rooms {
+        let missing: Vec<_> = cells.difference(&rooms).map(|c| c.0).collect();
+        return Err(invalid(format!(
+            "stairs need their landing cells in rooms; missing {missing:?}"
+        )));
+    }
+    let mut floor_overrides = floors::Overrides::new();
+    for item in list("floors")? {
+        let style = floor_style_value(required(&item, "style")?)?;
+        let cell = required_cell(&item, "cell", 0)?;
+        if style != 0 {
+            floor_overrides.insert(cell, floors::Patch { style });
+        }
+    }
+    floors::prune(&mut floor_overrides, &rooms, &stairs);
+    let mut walls = WallOverrides::new();
+    for item in list("walls")? {
+        let style = wall_style_value(required(&item, "style")?)?;
+        if style != WallStyle::Plain {
+            walls.insert(edge_param(&item, 0)?, style);
+        }
+    }
+    rooms::prune_connections(&rooms, &mut walls, &mut stairs, &regions);
+    let mut level = Snapshot {
+        spawn: None,
+        rooms,
+        regions,
+        walls,
+        stairs,
+        floors: floor_overrides,
+        props: vec![],
+    };
+    for (i, item) in list("props")?.into_iter().enumerate() {
+        let prop = Prop {
+            kind: prop_kind_value(required(&item, "kind")?)?,
+            position: position_param(&item, "position", 0)?
+                .ok_or_else(|| invalid(format!("prop {i}: position is required")))?,
+            rotation: rotation_param(&item, "rotation")?.unwrap_or(0),
+        };
+        props::validate(&level, &prop, None)
+            .map_err(|e| invalid(format!("prop {i} ({}): {e}", props::TYPES[prop.kind].0)))?;
+        level.props.push(prop);
+    }
+    if let Some(spawn) = cell_param(v, "spawn", 0)? {
+        let safe = level.rooms.contains(&spawn)
+            && floors::safe_spawn(&level.floors, spawn)
+            && !props::blocks_spawn(&level.props, spawn)
+            && !level
+                .stairs
+                .iter()
+                .any(|s| s.base == spawn || s.opening() == spawn);
+        if !safe {
+            return Err(invalid("spawn is not on a safe room cell"));
+        }
+        level.spawn = Some(spawn);
+    }
+    Ok(level)
+}
+
+fn level_import(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let source = p.get("level").filter(|v| v.is_object()).unwrap_or(&p);
+    let level = parse_level(source)?;
+    let height = i32_param(source, "height")?;
+    editor.remember();
+    editor.restore(level);
+    if let Some(height) = height.filter(|h| h.rem_euclid(4) == 0 && h.abs() <= 2000) {
+        editor.height = height;
+    }
+    editor.status = "Level imported".into();
+    tool.drag = None;
+    tool.selected_wall = None;
+    tool.selected_floor = None;
+    tool.cancel_props();
+    dirty.0 = true;
+    done(
+        &editor,
+        json!({
+            "rooms": editor.rooms.len(),
+            "stairs": editor.stairs.len(),
+            "props": editor.props.len(),
+            "walls": editor.walls.len(),
+        }),
+    )
+}
+
+fn level_clear(
+    _: In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    if editor.rooms.is_empty() && editor.props.is_empty() && editor.spawn.is_none() {
+        return Err(rejected("Level is already empty"));
+    }
+    editor.remember();
+    editor.restore(Snapshot {
+        spawn: None,
+        rooms: BTreeSet::new(),
+        regions: vec![],
+        walls: WallOverrides::new(),
+        stairs: BTreeSet::new(),
+        floors: floors::Overrides::new(),
+        props: vec![],
+    });
+    editor.status = "Level cleared".into();
+    tool.drag = None;
+    tool.selected_wall = None;
+    tool.selected_floor = None;
+    tool.cancel_props();
+    dirty.0 = true;
+    done(&editor, json!({}))
+}
+
+// ---------------------------------------------------------------------------
+// Camera
+// ---------------------------------------------------------------------------
+
+fn view_get(_: In<Option<Value>>, view: Res<View>) -> BrpResult {
+    Ok(view_json(&view))
+}
+
+fn view_set(In(params_in): In<Option<Value>>, mut view: ResMut<View>) -> BrpResult {
+    let p = params(params_in);
+    if let Some(target) = position_param(&p, "target", view.target.y as i32)? {
+        view.target = Vec3::from_array(target);
+    }
+    if let Some(yaw) = f32_param(&p, "yaw")? {
+        view.yaw = yaw;
+    }
+    if let Some(distance) = f32_param(&p, "distance")? {
+        view.distance = distance.clamp(8., 150.);
+    }
+    Ok(view_json(&view))
+}
+
+fn view_reset(_: In<Option<Value>>, mut view: ResMut<View>) -> BrpResult {
+    *view = View::default();
+    Ok(view_json(&view))
+}
+
+// ---------------------------------------------------------------------------
+// Playtest
+// ---------------------------------------------------------------------------
+
+fn play_start(
+    _: In<Option<Value>>,
+    editor: Res<Editor>,
+    view: Res<View>,
+    mut tool: ResMut<RoomTool>,
+    mut play: ResMut<Playtest>,
+    mut engine: NonSendMut<PhysicsEngine>,
+    mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) -> BrpResult {
+    if play.active {
+        return Err(rejected("Playtest is already running"));
+    }
+    let mut cursor = cursor
+        .single_mut()
+        .map_err(|_| internal("No primary window"))?;
+    playtest::start(
+        &editor,
+        &view,
+        &mut tool,
+        &mut play,
+        &mut engine,
+        &mut cursor,
+    )
+    .map_err(rejected)?;
+    Ok(play_json(&play))
+}
+
+fn play_stop(
+    _: In<Option<Value>>,
+    mut play: ResMut<Playtest>,
+    mut engine: NonSendMut<PhysicsEngine>,
+    mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) -> BrpResult {
+    if !play.active {
+        return Err(rejected("Playtest is not running"));
+    }
+    let mut cursor = cursor
+        .single_mut()
+        .map_err(|_| internal("No primary window"))?;
+    playtest::stop(&mut play, &mut engine, &mut cursor);
+    Ok(play_json(&play))
+}
+
+fn play_state(_: In<Option<Value>>, play: Res<Playtest>) -> BrpResult {
+    Ok(play_json(&play))
+}
+
+fn active(play: &Playtest) -> Result<(), BrpError> {
+    if play.active {
+        Ok(())
+    } else {
+        Err(rejected("Playtest is not running; call play.start first"))
+    }
+}
+
+/// Set the view direction in radians; `relative: true` adds to the current one.
+fn play_look(In(params_in): In<Option<Value>>, mut play: ResMut<Playtest>) -> BrpResult {
+    active(&play)?;
+    let p = params(params_in);
+    let relative = p.get("relative").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(yaw) = f32_param(&p, "yaw")? {
+        play.yaw = if relative { play.yaw + yaw } else { yaw };
+    }
+    if let Some(pitch) = f32_param(&p, "pitch")? {
+        play.pitch = if relative { play.pitch + pitch } else { pitch }.clamp(-1.5, 1.5);
+    }
+    Ok(play_json(&play))
+}
+
+/// Hold movement keys for a number of frames, exactly as a player would.
+fn play_move(
+    In(params_in): In<Option<Value>>,
+    play: Res<Playtest>,
+    mut queue: ResMut<super::InputQueue>,
+) -> BrpResult {
+    active(&play)?;
+    let p = params(params_in);
+    let directions: Vec<String> = match p.get("direction") {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("direction entries must be strings"))
+            })
+            .collect::<Result<_, _>>()?,
+        None | Some(Value::Null) => vec!["forward".into()],
+        Some(_) => return Err(invalid("direction must be a string or array")),
+    };
+    let mut keys = vec![];
+    for direction in &directions {
+        keys.push(match normalize(direction).as_str() {
+            "forward" | "w" | "ahead" => KeyCode::KeyW,
+            "back" | "backward" | "backwards" | "s" => KeyCode::KeyS,
+            "left" | "a" => KeyCode::KeyA,
+            "right" | "d" => KeyCode::KeyD,
+            other => {
+                return Err(invalid(format!(
+                    "direction must be forward, back, left or right, not {other}"
+                )));
+            }
+        });
+    }
+    if p.get("sprint").and_then(Value::as_bool) == Some(true) {
+        keys.push(KeyCode::ShiftLeft);
+    }
+    let frames = u32_param(&p, "frames")?.unwrap_or(30);
+    let last = hold_keys(&mut queue, &keys, frames);
+    if p.get("jump").and_then(Value::as_bool) == Some(true) {
+        hold_keys(&mut queue, &[KeyCode::Space], 1);
+    }
+    Ok(json!({ "queued": true, "frames": frames, "input_frame": last }))
+}
+
+fn play_jump(_: In<Option<Value>>, mut play: ResMut<Playtest>) -> BrpResult {
+    active(&play)?;
+    playtest::jump(&mut play);
+    Ok(play_json(&play))
+}
+
+fn play_respawn(_: In<Option<Value>>, mut play: ResMut<Playtest>) -> BrpResult {
+    active(&play)?;
+    playtest::respawn(&mut play);
+    Ok(play_json(&play))
+}
+
+/// Open or close the door in front of the character, like pressing E.
+fn play_interact(
+    _: In<Option<Value>>,
+    editor: Res<Editor>,
+    mut play: ResMut<Playtest>,
+    mut engine: NonSendMut<PhysicsEngine>,
+) -> BrpResult {
+    active(&play)?;
+    let door = playtest::toggle_door(&editor, &mut play, &mut engine);
+    Ok(json!({
+        "door": door.map(|e| edge_json(e, WallStyle::Door)),
+        "open": door.is_some_and(|e| play.open_doors.contains(&e)),
+        "playtest": play_json(&play),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn editor() -> Editor {
+        Editor {
+            height: 0,
+            spawn: None,
+            undo: vec![],
+            rooms: BTreeSet::new(),
+            regions: vec![],
+            walls: WallOverrides::new(),
+            stairs: BTreeSet::new(),
+            floors: floors::Overrides::new(),
+            props: vec![],
+            status: String::new(),
+        }
+    }
+
+    #[test]
+    fn cells_edges_and_styles_decode_from_every_accepted_form() {
+        assert_eq!(cell_value(&json!([1, 2]), 4).unwrap(), Cell([1, 4, 2]));
+        assert_eq!(cell_value(&json!([1, 8, 2]), 4).unwrap(), Cell([1, 8, 2]));
+        assert_eq!(
+            cell_value(&json!({ "x": -1, "z": 3 }), 0).unwrap(),
+            Cell([-1, 0, 3])
+        );
+        assert!(cell_value(&json!([1.5, 2]), 0).is_err());
+        assert!(cell_value(&json!([5000, 0]), 0).is_err());
+        let by_side = edge_param(&json!({ "cell": [0, 0], "side": "east" }), 0).unwrap();
+        assert_eq!(by_side, Edge::side(Cell([0, 0, 0]), 1));
+        let by_vertex =
+            edge_param(&json!({ "edge": { "vertex": [1, 0, 0], "axis": 1 } }), 0).unwrap();
+        assert_eq!(by_side, by_vertex);
+        assert_eq!(
+            wall_style_value(&json!("door / scaffold")).unwrap(),
+            WallStyle::DoorScaffold
+        );
+        assert_eq!(
+            wall_style_value(&json!("wall_gated")).unwrap(),
+            WallStyle::Grate
+        );
+        assert_eq!(floor_style_value(&json!("dark wood")).unwrap(), 3);
+        assert_eq!(prop_kind_value(&json!("Stacked crates")).unwrap(), 4);
+        assert_eq!(rotation_param(&json!({ "r": 270 }), "r").unwrap(), Some(3));
+        assert!(rotation_param(&json!({ "r": 4 }), "r").is_err());
+    }
+
+    #[test]
+    fn exported_levels_import_back_identically() {
+        let mut e = editor();
+        let sel = FloorSelection {
+            start: Cell([0, 0, 0]),
+            end: Cell([3, 0, 3]),
+        };
+        e.apply_floor_action(sel, FloorAction::Create);
+        e.apply_floor_action(
+            FloorSelection {
+                start: Cell([5, 0, 0]),
+                end: Cell([6, 0, 1]),
+            },
+            FloorAction::Create,
+        );
+        let stair = FloorSelection {
+            start: Cell([1, 0, 1]),
+            end: Cell([1, 0, 1]),
+        };
+        e.apply_floor_action(stair, FloorAction::Stairs);
+        e.apply_floor_action(stair, FloorAction::RotateRight);
+        e.paint_floor(
+            FloorSelection {
+                start: Cell([3, 0, 3]),
+                end: Cell([3, 0, 3]),
+            },
+            1,
+        );
+        e.convert_wall(Edge::side(Cell([0, 0, 0]), 0), WallStyle::Door);
+        assert!(e.place_prop(
+            Prop {
+                kind: 0,
+                position: [12.3, 0., 0.4],
+                rotation: 2
+            },
+            None
+        ));
+        let spawn = FloorSelection {
+            start: Cell([0, 0, 3]),
+            end: Cell([0, 0, 3]),
+        };
+        assert!(e.apply_floor_action(spawn, FloorAction::Spawn));
+        let exported = level_json(&e);
+        let imported = parse_level(&exported).unwrap();
+        assert_eq!(imported, e.snapshot());
+        assert!(parse_level(&json!({ "rooms": [[0, 0, 0]], "spawn": [1, 0, 0] })).is_err());
+        assert!(
+            parse_level(&json!({ "rooms": [[0, 0, 0]], "stairs": [{ "base": [0, 0, 0] }] }))
+                .is_err()
+        );
+        assert!(
+            parse_level(&json!({
+                "rooms": [[0, 0, 0]],
+                "props": [{ "kind": "chest", "position": [40., 0., 0.] }]
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn remote_edits_use_editor_rules_and_mark_the_scene_dirty() {
+        let mut app = App::new();
+        app.insert_resource(editor())
+            .init_resource::<RoomTool>()
+            .init_resource::<Dirty>();
+        let world = app.world_mut();
+        let create = world.register_system(room_create);
+        let created = world
+            .run_system_with(
+                create,
+                Some(json!({ "start": [0, 0], "end": [2, 2], "height": 0 })),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(created["cells"], 9);
+        assert!(world.resource::<Dirty>().0);
+        world.resource_mut::<Dirty>().0 = false;
+        let overlap = world
+            .run_system_with(create, Some(json!({ "start": [1, 1], "end": [4, 4] })))
+            .unwrap();
+        assert_eq!(overlap.unwrap_err().code, super::super::REJECTED);
+        assert!(!world.resource::<Dirty>().0);
+        let place = world.register_system(prop_place);
+        let placed = world
+            .run_system_with(
+                place,
+                Some(json!({ "kind": "chest", "position": [4.0, 4.0], "rotation": 1 })),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(placed["index"], 0);
+        let blocked = world
+            .run_system_with(
+                place,
+                Some(json!({ "kind": "chest", "position": [4.0, 4.0] })),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(blocked.message, "Prop overlaps another prop");
+        let stairs = world.register_system(stairs_add);
+        let added = world
+            .run_system_with(stairs, Some(json!({ "cell": [0, 0], "rotation": 2 })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(added["stair"]["rotation"], 2);
+        assert!(world.resource::<Editor>().rooms.contains(&Cell([0, 4, 0])));
+        let wall = world.register_system(wall_set);
+        let door = world
+            .run_system_with(
+                wall,
+                Some(json!({ "cell": [2, 0], "side": "east", "style": "Door" })),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(door["wall"]["style"], "Door");
+        let missing = world
+            .run_system_with(
+                wall,
+                Some(json!({ "cell": [10, 0], "side": 0, "style": "Door" })),
+            )
+            .unwrap();
+        assert!(missing.is_err());
+        let undo = world.register_system(undo);
+        for _ in 0..3 {
+            world.run_system_with(undo, None).unwrap().unwrap();
+        }
+        let e = world.resource::<Editor>();
+        assert_eq!(e.rooms.len(), 9);
+        assert!(e.props.is_empty() && e.stairs.is_empty() && e.walls.is_empty());
+        world.run_system_with(undo, None).unwrap().unwrap();
+        assert!(world.resource::<Editor>().rooms.is_empty());
+        assert!(world.run_system_with(undo, None).unwrap().is_err());
+    }
+}
