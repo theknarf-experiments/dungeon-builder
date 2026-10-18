@@ -1,0 +1,487 @@
+use crate::{
+    Editor, EditorHelp, RoomTool, View, label,
+    physics::{Character, CollisionWorld, EYE_HEIGHT},
+    rooms::Edge,
+    walls::{self, WallStyle},
+};
+use bevy::{
+    input::mouse::AccumulatedMouseMotion,
+    prelude::*,
+    window::{CursorGrabMode, CursorOptions},
+};
+use std::collections::BTreeSet;
+
+pub struct PlaytestPlugin;
+impl Plugin for PlaytestPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Playtest>()
+            .init_non_send::<PhysicsEngine>()
+            .insert_resource(Time::<Fixed>::from_hz(60.))
+            .add_systems(Startup, setup_ui)
+            .add_systems(
+                Update,
+                (control_mode, look, camera_follow, door_visuals, update_help)
+                    .chain()
+                    .before(crate::navigate),
+            )
+            .add_systems(FixedUpdate, step_player);
+    }
+}
+
+#[derive(Resource)]
+pub struct Playtest {
+    pub active: bool,
+    pub open_doors: BTreeSet<Edge>,
+    pub character: Character,
+    spawn_feet: Vec3,
+    yaw: f32,
+    pitch: f32,
+    jump: bool,
+    just_entered: bool,
+    pub notice: String,
+}
+impl Default for Playtest {
+    fn default() -> Self {
+        Self {
+            active: false,
+            open_doors: BTreeSet::new(),
+            character: Character::at(Vec3::ZERO),
+            spawn_feet: Vec3::ZERO,
+            yaw: 0.,
+            pitch: 0.,
+            jump: false,
+            just_entered: false,
+            notice: String::new(),
+        }
+    }
+}
+#[derive(Default)]
+struct PhysicsEngine {
+    scene: Option<CollisionWorld>,
+}
+#[derive(Component)]
+struct PlayButton;
+#[derive(Component)]
+struct Crosshair;
+#[derive(Component)]
+pub struct DoorRoot(pub Edge);
+#[derive(Component)]
+struct DoorLeaf {
+    closed: Transform,
+}
+
+fn setup_ui(mut commands: Commands) {
+    commands.spawn((
+        PlayButton,
+        label("Playtest [F5]", 17.),
+        Node {
+            position_type: PositionType::Absolute,
+            right: px(18.),
+            bottom: px(20.),
+            ..default()
+        },
+        GlobalZIndex(10),
+    ));
+    commands.spawn((
+        Crosshair,
+        label("+", 23.),
+        Node {
+            position_type: PositionType::Absolute,
+            left: percent(50),
+            top: percent(50),
+            display: Display::None,
+            ..default()
+        },
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control_mode(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut window: Single<(&Window, &mut CursorOptions)>,
+    editor: Res<Editor>,
+    view: Res<View>,
+    mut tool: ResMut<RoomTool>,
+    mut play: ResMut<Playtest>,
+    mut engine: NonSendMut<PhysicsEngine>,
+) {
+    let (window, cursor) = &mut *window;
+    let clicked_button = !play.active
+        && mouse.just_pressed(MouseButton::Left)
+        && window
+            .cursor_position()
+            .is_some_and(|p| p.x >= window.width() - 200. && p.y >= window.height() - 52.);
+    if play.active
+        && (keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::F5) || !window.focused)
+    {
+        play.active = false;
+        play.open_doors.clear();
+        play.jump = false;
+        engine.scene = None;
+        cursor.grab_mode = CursorGrabMode::None;
+        cursor.visible = true;
+        return;
+    }
+    if !play.active && (keys.just_pressed(KeyCode::F5) || clicked_button) {
+        let Some(spawn) = editor.spawn else {
+            play.notice =
+                "Select a floor tile and choose Set spawn point before playtesting.".into();
+            return;
+        };
+        if !editor.valid_spawn(spawn) {
+            play.notice = "The spawn tile is no longer a walkable floor.".into();
+            return;
+        }
+        match CollisionWorld::from_level(&editor.snapshot(), &BTreeSet::new()).and_then(|scene| {
+            let feet = scene.spawn_position(spawn)?;
+            Ok((scene, feet))
+        }) {
+            Ok((scene, feet)) => {
+                play.spawn_feet = feet;
+                engine.scene = Some(scene);
+                play.active = true;
+                play.open_doors.clear();
+                play.character = Character::at(play.spawn_feet);
+                play.yaw = view.yaw;
+                play.pitch = 0.;
+                play.jump = false;
+                play.just_entered = true;
+                play.notice.clear();
+                tool.selected_floor = None;
+                tool.selected_wall = None;
+                tool.drag = None;
+                cursor.grab_mode = CursorGrabMode::Locked;
+                cursor.visible = false;
+            }
+            Err(error) => play.notice = format!("Playtest could not start: {error}"),
+        }
+    }
+    if !play.active {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyR) && editor.spawn.is_some() {
+        play.character = Character::at(play.spawn_feet);
+        play.jump = false;
+    }
+    if keys.just_pressed(KeyCode::KeyE) {
+        let origin = play.character.feet + Vec3::Y * EYE_HEIGHT;
+        let forward = Quat::from_euler(EulerRot::YXZ, play.yaw, play.pitch, 0.) * -Vec3::Z;
+        let door = editor
+            .walls
+            .iter()
+            .filter(|(_, style)| matches!(style, WallStyle::Door | WallStyle::DoorScaffold))
+            .filter_map(|(edge, _)| {
+                walls::edge_distance(origin, forward, *edge)
+                    .filter(|d| *d < 3.)
+                    .map(|d| (*edge, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(edge, _)| edge);
+        if let Some(edge) = door {
+            let mut open = play.open_doors.clone();
+            if !open.remove(&edge) {
+                open.insert(edge);
+            }
+            // Do not close a leaf on the player standing in the doorway.
+            let center = edge.center();
+            if !open.contains(&edge) && (play.character.feet - center).with_y(0.).length() < 0.85 {
+                return;
+            }
+            if let Ok(scene) = CollisionWorld::from_level(&editor.snapshot(), &open) {
+                engine.scene = Some(scene);
+                play.open_doors = open;
+            }
+        }
+    }
+}
+
+fn look(
+    keys: Res<ButtonInput<KeyCode>>,
+    motion: Res<AccumulatedMouseMotion>,
+    mut play: ResMut<Playtest>,
+) {
+    if !play.active {
+        return;
+    }
+    if play.just_entered {
+        play.just_entered = false;
+        return;
+    }
+    play.yaw -= motion.delta.x * 0.0025;
+    play.pitch = (play.pitch - motion.delta.y * 0.0025).clamp(-1.5, 1.5);
+    if keys.just_pressed(KeyCode::Space) {
+        play.jump = true;
+    }
+}
+
+fn step_player(
+    time: Res<Time<Fixed>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    editor: Res<Editor>,
+    mut play: ResMut<Playtest>,
+    engine: NonSend<PhysicsEngine>,
+) {
+    if !play.active {
+        return;
+    }
+    let Some(scene) = &engine.scene else {
+        return;
+    };
+    let mut input = Vec3::ZERO;
+    if keys.pressed(KeyCode::KeyW) {
+        input.z -= 1.;
+    }
+    if keys.pressed(KeyCode::KeyS) {
+        input.z += 1.;
+    }
+    if keys.pressed(KeyCode::KeyA) {
+        input.x -= 1.;
+    }
+    if keys.pressed(KeyCode::KeyD) {
+        input.x += 1.;
+    }
+    let speed = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+        7.
+    } else {
+        4.5
+    };
+    let wish = Quat::from_rotation_y(play.yaw) * input.normalize_or_zero() * speed;
+    let jump = play.jump;
+    play.jump = false;
+    play.character.step(scene, wish, jump, time.delta_secs());
+    if let Some(spawn) = editor.spawn
+        && (play.character.feet.y < spawn.center().y - 30. || !play.character.feet.is_finite())
+    {
+        play.character = Character::at(play.spawn_feet);
+    }
+}
+
+fn camera_follow(play: Res<Playtest>, mut camera: Single<&mut Transform, With<Camera3d>>) {
+    if play.active {
+        **camera = Transform::from_translation(play.character.feet + Vec3::Y * EYE_HEIGHT)
+            .with_rotation(Quat::from_euler(EulerRot::YXZ, play.yaw, play.pitch, 0.));
+    }
+}
+
+fn door_visuals(
+    mut commands: Commands,
+    play: Res<Playtest>,
+    mut leaves: Query<(Entity, &Name, &ChildOf, &mut Transform, Option<&DoorLeaf>)>,
+    parents: Query<&ChildOf>,
+    roots: Query<&DoorRoot>,
+) {
+    for (entity, name, parent, mut transform, saved) in &mut leaves {
+        if !name.as_str().ends_with("_door") {
+            continue;
+        }
+        let mut ancestor = parent.parent();
+        let mut edge = None;
+        for _ in 0..32 {
+            if let Ok(root) = roots.get(ancestor) {
+                edge = Some(root.0);
+                break;
+            }
+            let Ok(parent) = parents.get(ancestor) else {
+                break;
+            };
+            ancestor = parent.parent();
+        }
+        let Some(edge) = edge else {
+            continue;
+        };
+        let closed = saved.map(|s| s.closed).unwrap_or(*transform);
+        if saved.is_none() {
+            commands.entity(entity).insert(DoorLeaf { closed });
+        }
+        *transform = closed;
+        if play.active && play.open_doors.contains(&edge) {
+            transform.rotation =
+                closed.rotation * Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+        }
+    }
+}
+
+fn update_help(
+    play: Res<Playtest>,
+    mut help: Single<&mut Text, (With<EditorHelp>, Without<PlayButton>)>,
+    mut button: Single<&mut Text, With<PlayButton>>,
+    mut crosshair: Single<&mut Node, With<Crosshair>>,
+) {
+    if play.active {
+        help.0="WASD move / Mouse look / Space jump / Shift sprint\nE open / close door / R respawn / Esc return to editor".into();
+        button.0 = "Return to editor [Esc]".into();
+        crosshair.display = Display::Flex;
+    } else {
+        help.0="Drag to select floor / Click wall / Right-click deselect\n1-9 / 0 switch floor / R rotate selected stairs\n[ ] previous / next floor / H show all floors\nWASD pan / Q E orbit / wheel zoom / Ctrl+Z undo\nF5 playtest".into();
+        if !play.notice.is_empty() {
+            help.0.push('\n');
+            help.0.push_str(&play.notice);
+        }
+        button.0 = "Playtest [F5]".into();
+        crosshair.display = Display::None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FloorAction, FloorSelection, rooms::Cell};
+    #[test]
+    fn editor_and_playtest_systems_start_and_switch_together() {
+        let mut editor = Editor {
+            spawn: None,
+            height: 0,
+            undo: vec![],
+            rooms: BTreeSet::new(),
+            regions: vec![],
+            walls: default(),
+            stairs: default(),
+            floors: default(),
+            status: String::new(),
+        };
+        let cell = Cell([0, 0, 0]);
+        let selection = FloorSelection {
+            start: cell,
+            end: cell,
+        };
+        editor.apply_floor_action(selection, FloorAction::Create);
+        editor.apply_floor_action(selection, FloorAction::Spawn);
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+        app.add_message::<bevy::input::mouse::MouseWheel>();
+        app.insert_resource(editor)
+            .init_resource::<View>()
+            .init_resource::<RoomTool>();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>();
+        app.add_plugins(PlaytestPlugin);
+        app.world_mut()
+            .spawn((Window::default(), CursorOptions::default()));
+        app.add_systems(
+            Startup,
+            (
+                crate::setup,
+                crate::setup_wall_highlight,
+                crate::setup_floor_highlight,
+                crate::floor_picker::setup,
+            ),
+        );
+        app.add_systems(
+            Update,
+            (
+                crate::navigate,
+                crate::edit,
+                crate::floor_visibility,
+                crate::update_wall_highlight,
+                crate::update_floor_highlight,
+                crate::update_inspector,
+                crate::update_floor_inspector,
+                crate::floor_picker::update,
+            )
+                .chain(),
+        );
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F5);
+        app.update();
+        assert!(app.world().resource::<Playtest>().active);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert!(!app.world().resource::<Playtest>().active);
+    }
+
+    #[test]
+    fn opening_door_rotates_only_its_leaf_and_exit_restores_it() {
+        let edge = Edge::side(Cell([0, 0, 0]), 0);
+        let mut app = App::new();
+        app.insert_resource(Playtest {
+            active: true,
+            open_doors: BTreeSet::from([edge]),
+            ..default()
+        });
+        app.add_systems(Update, door_visuals);
+        let root = app.world_mut().spawn(DoorRoot(edge)).id();
+        let closed = Transform::from_xyz(-0.82, 0., 0.);
+        let leaf = app
+            .world_mut()
+            .spawn((Name::new("wall_doorway_door"), closed, ChildOf(root)))
+            .id();
+        app.update();
+        let transform = app.world().get::<Transform>(leaf).unwrap();
+        assert_eq!(transform.translation, closed.translation);
+        assert!(
+            transform
+                .rotation
+                .angle_between(Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2))
+                < 0.001
+        );
+        app.world_mut().resource_mut::<Playtest>().active = false;
+        app.update();
+        assert_eq!(*app.world().get::<Transform>(leaf).unwrap(), closed);
+    }
+
+    #[test]
+    fn playtest_entry_and_exit_lock_cursor_and_preserve_editor() {
+        let mut editor = Editor {
+            spawn: None,
+            height: 0,
+            undo: vec![],
+            rooms: BTreeSet::new(),
+            regions: vec![],
+            walls: default(),
+            stairs: default(),
+            floors: default(),
+            status: String::new(),
+        };
+        let cell = Cell([0, 0, 0]);
+        let selection = FloorSelection {
+            start: cell,
+            end: cell,
+        };
+        editor.apply_floor_action(selection, FloorAction::Create);
+        editor.apply_floor_action(selection, FloorAction::Spawn);
+        let snapshot = editor.snapshot();
+        let mut app = App::new();
+        app.insert_resource(editor);
+        app.init_resource::<View>();
+        app.init_resource::<RoomTool>();
+        app.init_resource::<Playtest>();
+        app.init_non_send::<PhysicsEngine>();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<ButtonInput<MouseButton>>();
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), CursorOptions::default()))
+            .id();
+        app.add_systems(Update, control_mode);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F5);
+        app.update();
+        assert!(app.world().resource::<Playtest>().active);
+        assert_eq!(
+            app.world().get::<CursorOptions>(window).unwrap().grab_mode,
+            CursorGrabMode::Locked
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert!(!app.world().resource::<Playtest>().active);
+        assert!(app.world().get::<CursorOptions>(window).unwrap().visible);
+        assert_eq!(app.world().resource::<Editor>().snapshot(), snapshot);
+    }
+}
