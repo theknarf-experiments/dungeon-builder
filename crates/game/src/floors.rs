@@ -258,6 +258,7 @@ pub(crate) fn placements_with(pack: &Pack, level: &Snapshot) -> Vec<Placement> {
             continue;
         }
         match recipe {
+            FloorRecipe::Open => {}
             FloorRecipe::Single { asset, rotate } => {
                 emit(&mut out, asset, center, turn(*rotate, h));
             }
@@ -632,14 +633,19 @@ mod tests {
                         assert_eq!(p.asset, *asset);
                         tile * tile
                     }
+                    FloorRecipe::Open => 0.,
                 })
                 .sum();
-            assert_eq!(
-                area,
-                9. * tile * tile,
-                "incorrect native coverage for {}",
-                definition.label
-            );
+            if matches!(definition.recipe, FloorRecipe::Open) {
+                assert!(objects.is_empty(), "{} places nothing", definition.label);
+            } else {
+                assert_eq!(
+                    area,
+                    9. * tile * tile,
+                    "incorrect native coverage for {}",
+                    definition.label
+                );
+            }
             crate::physics::CollisionWorld::from_level(&e.snapshot(), &BTreeSet::new()).unwrap();
         }
         e.paint_floor(sel, 4);

@@ -400,6 +400,10 @@ pub enum FloorRecipe {
     },
     /// One tile-sized model per cell.
     Single { asset: String, rotate: bool },
+    /// Nothing at all: the cell is open air that belongs to the room, so its
+    /// boundary still gets walls (a tall room with a balcony) but it has no
+    /// floor and no collision. Such a style must be unsafe to spawn on.
+    Open,
 }
 
 impl FloorRecipe {
@@ -424,6 +428,7 @@ impl FloorRecipe {
                 vec![("block", block.as_str()), ("single", single.as_str())]
             }
             FloorRecipe::Single { asset, .. } => vec![("asset", asset.as_str())],
+            FloorRecipe::Open => vec![],
         }
     }
 }
@@ -910,7 +915,16 @@ fn validate_floor_styles(styles: &[FloorStyleDef]) -> Result<(), String> {
                 return Err(format!("{field}.{name} must not be empty"));
             }
         }
+        if matches!(style.recipe, FloorRecipe::Open) {
+            if style.safe_spawn {
+                return Err(format!("{field} is open air and cannot be safe_spawn"));
+            }
+            if style.corner.is_some() {
+                return Err(format!("{field} is open air and cannot have a corner"));
+            }
+        }
         match &style.recipe {
+            FloorRecipe::Open => {}
             FloorRecipe::Mixed {
                 large_every,
                 subdivide,
@@ -1547,7 +1561,8 @@ mod tests {
                 "Dark wood",
                 "Grate",
                 "Open grate",
-                "Spikes"
+                "Spikes",
+                "Air"
             ]
         );
         let unsafe_: Vec<_> = get()
@@ -1557,7 +1572,7 @@ mod tests {
             .filter(|s| !s.safe_spawn)
             .map(|s| s.label.as_str())
             .collect();
-        assert_eq!(unsafe_, ["Open grate", "Spikes"]);
+        assert_eq!(unsafe_, ["Open grate", "Spikes", "Air"]);
     }
 
     #[test]
@@ -1625,7 +1640,12 @@ mod tests {
     fn kaykit_corner_pieces_parse() {
         use crate::rooms::Corner;
         let styles = &get().floors.styles;
-        assert!(styles.iter().all(|s| s.corner.is_some()));
+        // Every floor that places tiles has a corner piece; open air has none.
+        assert!(
+            styles
+                .iter()
+                .all(|s| s.corner.is_some() == !matches!(s.recipe, FloorRecipe::Open))
+        );
         let stone = styles[0].corner.as_ref().unwrap();
         assert_eq!(
             (

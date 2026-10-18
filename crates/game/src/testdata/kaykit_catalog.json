@@ -78,6 +78,12 @@
         "index": 6,
         "label": "Spikes",
         "safe_spawn": false
+      },
+      {
+        "corner": null,
+        "index": 7,
+        "label": "Air",
+        "safe_spawn": false
       }
     ],
     "max_cells_per_edit": 4096,

@@ -321,6 +321,10 @@ its mask matches the vertex. Validation requires one bit for `end`, `0b0101` or
     `subdivide`x`subdivide` `small` pieces.
   - `Block(block, cells, single)`: one `cells`x`cells` model where a square of
     same-style cells fits, otherwise a tile-sized `single`.
+  - `Open`: nothing is placed. The cell is open air that still belongs to its
+    room, so the room's boundary gets walls; paint an upper storey with it
+    (bundled style `Air`) to give a tall room two-storey walls around a
+    balcony. It must be `safe_spawn: false` and has no corner piece.
 
   Add `corner: Some((asset: "floor_moss_corner", cuts: SW))` to allow cut
   corners, with `quarters: Some("floor_moss_small")` when the recipe has no

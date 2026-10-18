@@ -294,6 +294,9 @@
                 recipe: Single(asset: "floor_tile_big_spikes", rotate: true),
                 corner: Some((asset: "floor_tile_small_corner", cuts: SW, quarters: Some("floor_tile_small"))),
             ),
+            // Open air: an upper-storey cell with no floor, so a tall room keeps
+            // its two-storey walls around a balcony. Nothing can stand on it.
+            (label: "Air", safe_spawn: false, recipe: Open),
         ],
     ),
     // Props, in gallery order. A prop's index in this list is its protocol
