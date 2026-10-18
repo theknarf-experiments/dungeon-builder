@@ -5,6 +5,8 @@ mod floor_picker;
 mod floors;
 mod physics;
 mod playtest;
+mod prop_picker;
+mod props;
 mod rooms;
 mod walls;
 use rooms::{Cell, Edge, Stair, TILE};
@@ -12,6 +14,7 @@ use walls::{WallOverrides, WallStyle};
 
 const INSPECTOR_TOP: f32 = 0.0;
 const INSPECTOR_WIDTH: f32 = 300.0;
+const FLOOR_ACTION_TOP: f32 = 72.;
 const OPTIONS_PER_PAGE: usize = 10;
 
 fn project_root() -> PathBuf {
@@ -31,7 +34,7 @@ fn main() {
                 })
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        title: "Dungeon builder · Level editor".into(),
+                        title: "Dungeon builder / Level editor".into(),
                         resolution: (1440, 960).into(),
                         ..default()
                     }),
@@ -54,6 +57,7 @@ fn main() {
             walls: WallOverrides::new(),
             stairs: BTreeSet::new(),
             floors: crate::floors::Overrides::new(),
+            props: vec![],
             status: "Ready - drag on the grid to select floor cells".into(),
         })
         .init_resource::<View>()
@@ -64,7 +68,8 @@ fn main() {
                 setup,
                 setup_wall_highlight,
                 setup_floor_highlight,
-                floor_picker::setup,
+                floor_picker::setup.after(setup),
+                prop_picker::setup,
             ),
         )
         .add_systems(
@@ -79,6 +84,8 @@ fn main() {
                 update_inspector,
                 update_floor_inspector,
                 floor_picker::update,
+                prop_picker::update,
+                props::preview,
             )
                 .chain(),
         )
@@ -100,6 +107,7 @@ struct Snapshot {
     walls: WallOverrides,
     stairs: BTreeSet<Stair>,
     floors: floors::Overrides,
+    props: Vec<props::Prop>,
 }
 
 #[derive(Resource)]
@@ -112,6 +120,7 @@ struct Editor {
     walls: WallOverrides,
     stairs: BTreeSet<Stair>,
     floors: floors::Overrides,
+    props: Vec<props::Prop>,
     status: String,
 }
 
@@ -124,6 +133,7 @@ impl Editor {
             walls: self.walls.clone(),
             stairs: self.stairs.clone(),
             floors: self.floors.clone(),
+            props: self.props.clone(),
         }
     }
 
@@ -134,11 +144,13 @@ impl Editor {
         self.walls = level.walls;
         self.stairs = level.stairs;
         self.floors = level.floors;
+        self.props = level.props;
     }
 
     fn valid_spawn(&self, cell: Cell) -> bool {
         self.rooms.contains(&cell)
             && floors::safe_spawn(&self.floors, cell)
+            && !props::blocks_spawn(&self.props, cell)
             && !self
                 .stairs
                 .iter()
@@ -207,6 +219,7 @@ impl Editor {
                 self.rooms = cells;
                 self.regions = regions;
                 floors::prune(&mut self.floors, &self.rooms, &self.stairs);
+                self.prune_props();
                 if self.spawn.is_some_and(|cell| !self.valid_spawn(cell)) {
                     self.spawn = None;
                 }
@@ -276,6 +289,7 @@ impl Editor {
             &plan.regions,
         );
         floors::prune(&mut plan.floors, &plan.rooms, &plan.stairs);
+        props::prune(&mut plan);
         if plan.spawn.is_some_and(|cell| {
             !plan.rooms.contains(&cell)
                 || plan
@@ -301,10 +315,44 @@ impl Editor {
         }
         self.remember();
         self.floors = next;
+        self.prune_props();
         if self.spawn.is_some_and(|c| !self.valid_spawn(c)) {
             self.spawn = None;
         }
         self.status = format!("Floor: {}", floors::STYLES[style].label);
+        true
+    }
+
+    fn prune_props(&mut self) {
+        let mut level = self.snapshot();
+        props::prune(&mut level);
+        self.props = level.props;
+    }
+
+    fn place_prop(&mut self, prop: props::Prop, replacing: Option<usize>) -> bool {
+        if replacing.is_some_and(|i| i >= self.props.len())
+            || props::validate(&self.snapshot(), &prop, replacing).is_err()
+        {
+            return false;
+        }
+        if replacing.is_some_and(|i| self.props.get(i) == Some(&prop)) {
+            return false;
+        }
+        self.remember();
+        if let Some(i) = replacing {
+            self.props[i] = prop;
+        } else {
+            self.props.push(prop);
+        }
+        true
+    }
+
+    fn remove_prop(&mut self, index: usize) -> bool {
+        if index >= self.props.len() {
+            return false;
+        }
+        self.remember();
+        self.props.remove(index);
         true
     }
 
@@ -323,10 +371,30 @@ struct RoomTool {
     selected_wall: Option<Edge>,
     hovered_wall: Option<Edge>,
     wall_page: usize,
+    props_open: bool,
+    prop_page: usize,
+    selected_prop: Option<usize>,
+    placing_prop: Option<usize>,
+    moving_prop: Option<usize>,
+    prop_rotation: u8,
+    prop_preview: Option<props::Prop>,
     drag: Option<FloorDrag>,
     selected_floor: Option<FloorSelection>,
 }
 impl RoomTool {
+    fn toggle_props(&mut self) {
+        self.props_open = !self.props_open;
+        self.selected_floor = None;
+        self.selected_wall = None;
+        self.drag = None;
+        self.cancel_props();
+    }
+    fn cancel_props(&mut self) {
+        self.selected_prop = None;
+        self.placing_prop = None;
+        self.moving_prop = None;
+        self.prop_preview = None;
+    }
     fn apply_floor_action(&mut self, editor: &mut Editor, action: FloorAction) -> bool {
         let Some(selection) = self.selected_floor else {
             return false;
@@ -334,6 +402,7 @@ impl RoomTool {
         if !editor.apply_floor_action(selection, action) {
             return false;
         }
+        self.cancel_props();
         if matches!(action, FloorAction::Create | FloorAction::Remove) {
             self.selected_floor = None;
         }
@@ -457,7 +526,8 @@ fn visible_floor_actions(editor: &Editor, selection: FloorSelection) -> Vec<Floo
 }
 
 fn floor_panel_height(editor: &Editor, selection: FloorSelection) -> f32 {
-    120. + visible_floor_actions(editor, selection).len() as f32 * 36.
+    (FLOOR_ACTION_TOP + 32.)
+        + visible_floor_actions(editor, selection).len() as f32 * 36.
         + if floors::eligible(&editor.snapshot(), selection) {
             floor_picker::height()
         } else {
@@ -528,7 +598,7 @@ fn setup(mut commands: Commands) {
         },
         Transform::from_xyz(10., 20., 8.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    commands.spawn((EditorHelp,label("Drag to select floor  /  Click wall to select  /  Right-click deselect\n1-9 / 0 switch floor  /  R rotate selected stairs\n[ ] previous / next floor  /  Shift+[ ] fine height\nH show all floors  /  Esc deselect / cancel  /  Delete restore plain wall\nWASD pan  /  Q E orbit  /  wheel zoom  /  Home reset\nCtrl/Cmd+Z undo", 16.), Node { position_type: PositionType::Absolute, left: px(18.), bottom: px(20.), ..default() }));
+    commands.spawn((EditorHelp,label("P props menu  /  Drag to select floor  /  Click wall to select  /  Right-click deselect\n1-9 / 0 switch floor  /  R rotate stairs / prop\n[ ] previous / next floor  /  Shift+[ ] fine height\nH show all floors  /  Esc deselect / cancel  /  Delete restore plain wall\nWASD pan  /  Q E orbit  /  wheel zoom  /  Home reset\nCtrl/Cmd+Z undo", 16.), Node { position_type: PositionType::Absolute, left: px(18.), bottom: px(20.), ..default() }));
     commands.spawn((
         InspectorPart,
         Node {
@@ -544,7 +614,7 @@ fn setup(mut commands: Commands) {
     ));
     commands.spawn((
         InspectorPart,
-        label("SELECTED WALL / Right-click close", 16.),
+        label("SELECTED WALL", 16.),
         Node {
             position_type: PositionType::Absolute,
             right: px(18.),
@@ -582,21 +652,25 @@ fn setup(mut commands: Commands) {
             ..default()
         },
     ));
+    let floor_panel = commands
+        .spawn((
+            FloorInspectorPart,
+            FloorPanelBackground,
+            GlobalZIndex(20),
+            Node {
+                position_type: PositionType::Absolute,
+                right: px(0.),
+                top: px(INSPECTOR_TOP),
+                width: px(INSPECTOR_WIDTH),
+                height: px(180.),
+                display: Display::None,
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.065, 0.08, 0.115)),
+        ))
+        .id();
     commands.spawn((
-        FloorInspectorPart,
-        FloorPanelBackground,
-        Node {
-            position_type: PositionType::Absolute,
-            right: px(0.),
-            top: px(INSPECTOR_TOP),
-            width: px(INSPECTOR_WIDTH),
-            height: px(180.),
-            display: Display::None,
-            ..default()
-        },
-        BackgroundColor(Color::srgb(0.065, 0.08, 0.115)),
-    ));
-    commands.spawn((
+        ChildOf(floor_panel),
         FloorInspectorPart,
         FloorSummary,
         label("", 15.),
@@ -612,13 +686,14 @@ fn setup(mut commands: Commands) {
     for (row, action) in FloorAction::ALL.into_iter().enumerate() {
         commands
             .spawn((
+                ChildOf(floor_panel),
                 FloorInspectorPart,
                 FloorActionLabel(action),
                 label("", 16.),
                 Node {
                     position_type: PositionType::Absolute,
                     right: px(18.),
-                    top: px(INSPECTOR_TOP + 88. + row as f32 * 36.),
+                    top: px(INSPECTOR_TOP + FLOOR_ACTION_TOP + row as f32 * 36.),
                     width: px(INSPECTOR_WIDTH - 36.),
                     display: Display::None,
                     ..default()
@@ -710,7 +785,7 @@ fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Pl
             Transform::from_translation(Vec3::from_array(placement.position)).with_rotation(
                 Quat::from_rotation_y(placement.rotation as f32 * std::f32::consts::FRAC_PI_2),
             ),
-            Placed(placement.position[1]),
+            Placed(props::floor_height(placement)),
         ))
         .id();
     if let Some(edge) = physics::door_edge(placement) {
@@ -734,15 +809,20 @@ fn edit(
     if play.active {
         return;
     }
+    room_tool.prop_preview = None;
     let ctrl = keys.pressed(KeyCode::ControlLeft)
         || keys.pressed(KeyCode::ControlRight)
         || keys.pressed(KeyCode::SuperLeft)
         || keys.pressed(KeyCode::SuperRight);
+    if !ctrl && keys.just_pressed(KeyCode::KeyP) {
+        room_tool.toggle_props();
+    }
     if !ctrl && let Some(height) = number_floor(&keys) {
         editor.height = height;
         room_tool.drag = None;
         room_tool.selected_wall = None;
         room_tool.selected_floor = None;
+        room_tool.cancel_props();
     }
     if keys.just_pressed(KeyCode::KeyH) {
         room_tool.show_all = !room_tool.show_all;
@@ -754,6 +834,8 @@ fn edit(
         room_tool.drag = None;
         room_tool.selected_wall = None;
         room_tool.selected_floor = None;
+        room_tool.cancel_props();
+        room_tool.props_open = false;
     }
     let elevation_step = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
         1
@@ -765,12 +847,14 @@ fn edit(
         room_tool.drag = None;
         room_tool.selected_wall = None;
         room_tool.selected_floor = None;
+        room_tool.cancel_props();
     }
     if keys.just_pressed(KeyCode::BracketRight) {
         editor.height = (editor.height + elevation_step).min(200);
         room_tool.drag = None;
         room_tool.selected_wall = None;
         room_tool.selected_floor = None;
+        room_tool.cancel_props();
     }
     let mut rebuild = false;
     if ctrl
@@ -778,6 +862,7 @@ fn edit(
         && let Some(objects) = editor.undo.pop()
     {
         editor.restore(objects);
+        room_tool.cancel_props();
         room_tool.drag = None;
         editor.status = "Undone".into();
         rebuild = true;
@@ -786,24 +871,39 @@ fn edit(
         rebuild |= room_tool.apply_floor_action(&mut editor, FloorAction::Create);
     }
     if !ctrl && keys.just_pressed(KeyCode::KeyR) {
-        let action = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-            FloorAction::RotateLeft
+        let left = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        if room_tool.placing_prop.is_some() {
+            room_tool.prop_rotation = (room_tool.prop_rotation + if left { 3 } else { 1 }) % 4;
+        } else if let Some(i) = room_tool.selected_prop {
+            if let Some(mut prop) = editor.props.get(i).cloned() {
+                prop.rotation = (prop.rotation + if left { 3 } else { 1 }) % 4;
+                rebuild |= editor.place_prop(prop, Some(i));
+            }
         } else {
-            FloorAction::RotateRight
-        };
-        if let Some(selection) = room_tool.selected_floor
-            && editor.selected_stair(selection).is_some()
-        {
-            rebuild |= room_tool.apply_floor_action(&mut editor, action);
+            let action = if left {
+                FloorAction::RotateLeft
+            } else {
+                FloorAction::RotateRight
+            };
+            if let Some(selection) = room_tool.selected_floor
+                && editor.selected_stair(selection).is_some()
+            {
+                rebuild |= room_tool.apply_floor_action(&mut editor, action);
+            }
         }
     }
-    if keys.just_pressed(KeyCode::Backspace) {
-        rebuild |= room_tool.apply_floor_action(&mut editor, FloorAction::Remove);
-    }
-    if (keys.just_pressed(KeyCode::Delete) || keys.just_pressed(KeyCode::Backspace))
-        && let Some(edge) = room_tool.selected_wall
-    {
-        rebuild |= editor.convert_wall(edge, WallStyle::Plain);
+    if keys.just_pressed(KeyCode::Backspace) || keys.just_pressed(KeyCode::Delete) {
+        if let Some(i) = room_tool.selected_prop {
+            rebuild |= editor.remove_prop(i);
+            room_tool.cancel_props();
+        } else if room_tool.placing_prop.is_none() {
+            if keys.just_pressed(KeyCode::Backspace) {
+                rebuild |= room_tool.apply_floor_action(&mut editor, FloorAction::Remove);
+            }
+            if let Some(edge) = room_tool.selected_wall {
+                rebuild |= editor.convert_wall(edge, WallStyle::Plain);
+            }
+        }
     }
     let edges = rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs);
     if room_tool
@@ -812,30 +912,34 @@ fn edit(
     {
         room_tool.selected_wall = None;
         room_tool.selected_floor = None;
+        room_tool.cancel_props();
     }
     room_tool.hovered_wall = None;
     if let Some(cursor) = window
         .cursor_position()
         .filter(|cursor| cursor.x < window.width() - 200. || cursor.y < window.height() - 52.)
     {
-        if room_tool.selected_floor.is_some()
+        if room_tool.props_open
+            && cursor.x >= window.width() - INSPECTOR_WIDTH
+            && cursor.y < INSPECTOR_TOP + prop_picker::HEIGHT
+        {
+            if mouse.just_pressed(MouseButton::Left) {
+                rebuild |= prop_picker::click(&mut editor, &mut room_tool, cursor, window.width());
+            }
+        } else if room_tool.selected_floor.is_some()
             && cursor.x >= window.width() - INSPECTOR_WIDTH
             && cursor.y
                 < INSPECTOR_TOP + floor_panel_height(&editor, room_tool.selected_floor.unwrap())
         {
             let actions = visible_floor_actions(&editor, room_tool.selected_floor.unwrap());
-            if mouse.just_pressed(MouseButton::Left) && cursor.y >= INSPECTOR_TOP + 80. {
+            if mouse.just_pressed(MouseButton::Left)
+                && cursor.y >= INSPECTOR_TOP + FLOOR_ACTION_TOP - 8.
+            {
                 let top = floor_picker::top(&editor, room_tool.selected_floor.unwrap());
                 if cursor.y >= top {
-                    let selection = room_tool.selected_floor.unwrap();
-                    if floors::eligible(&editor.snapshot(), selection) {
-                        let row = ((cursor.y - top - 32.) / 28.) as usize;
-                        if cursor.y >= top + 32. && row < floors::STYLES.len() {
-                            rebuild |= editor.paint_floor(selection, row);
-                        }
-                    }
+                    rebuild |= floor_picker::click(&mut editor, &mut room_tool, cursor);
                 } else {
-                    let row = ((cursor.y - INSPECTOR_TOP - 80.) / 36.) as usize;
+                    let row = ((cursor.y - INSPECTOR_TOP - FLOOR_ACTION_TOP + 8.) / 36.) as usize;
                     if let Some(&action) = actions.get(row) {
                         rebuild |= room_tool.apply_floor_action(&mut editor, action);
                     }
@@ -870,7 +974,33 @@ fn edit(
                 InfinitePlane3d::new(Vec3::Y),
             )
         {
+            if let Some(kind) = room_tool.placing_prop {
+                let prop = props::Prop {
+                    kind,
+                    position: [point.x, editor.height as f32, point.z],
+                    rotation: room_tool.prop_rotation,
+                };
+                room_tool.prop_preview = Some(prop.clone());
+                if mouse.just_pressed(MouseButton::Left) {
+                    let replacing = room_tool.moving_prop;
+                    if editor.place_prop(prop, replacing) {
+                        rebuild = true;
+                        room_tool.moving_prop = None;
+                        if replacing.is_some() {
+                            room_tool.placing_prop = None;
+                            room_tool.selected_prop = replacing;
+                        }
+                    }
+                }
+            } else if mouse.just_pressed(MouseButton::Left)
+                && let Some(index) = props::pick(&editor, ray.origin, ray.direction.as_vec3())
             {
+                room_tool.selected_prop = Some(index);
+                room_tool.props_open = true;
+                room_tool.selected_wall = None;
+                room_tool.selected_floor = None;
+                room_tool.drag = None;
+            } else {
                 room_tool.hovered_wall =
                     walls::pick_edge(ray.origin, ray.direction.as_vec3(), &edges, editor.height);
                 let mut cell = Cell::from_point(point, editor.height);
@@ -905,6 +1035,8 @@ fn edit(
                     });
                     room_tool.selected_wall = None;
                     room_tool.selected_floor = None;
+                    room_tool.cancel_props();
+                    room_tool.props_open = false;
                 }
                 if let Some(mut drag) = room_tool.drag {
                     drag.selection.end = Cell([cell.0[0], drag.selection.start.0[1], cell.0[2]]);
@@ -952,7 +1084,7 @@ fn edit(
         for entity in &placed {
             commands.entity(entity).despawn();
         }
-        for placement in &floors::placements(&editor.snapshot()) {
+        for placement in &props::placements(&editor.snapshot()) {
             spawn_placement(&mut commands, &server, placement);
         }
     }
@@ -1057,7 +1189,7 @@ fn update_floor_inspector(
         if background {
             node.height = px(selection
                 .map(|s| floor_panel_height(&editor, s))
-                .unwrap_or(120.));
+                .unwrap_or(FLOOR_ACTION_TOP + 32.));
         }
     }
     let counts = selection.and_then(|s| s.counts(&editor.rooms));
@@ -1083,7 +1215,7 @@ fn update_floor_inspector(
                 Display::None
             };
             if let Some(row) = row {
-                node.top = px(INSPECTOR_TOP + 88. + row as f32 * 36.);
+                node.top = px(INSPECTOR_TOP + FLOOR_ACTION_TOP + row as f32 * 36.);
             }
         }
         let enabled = selection.is_some_and(|s| {
@@ -1167,6 +1299,7 @@ fn draw_grid(
             color,
         );
     }
+    props::draw(&mut gizmos, &editor, &tool);
     if let Some(edge) = tool.hovered_wall {
         outline_wall(&mut gizmos, edge, Color::srgb(0.4, 0.8, 1.));
     }
@@ -1271,6 +1404,7 @@ mod tests {
             walls: WallOverrides::new(),
             stairs: BTreeSet::new(),
             floors: crate::floors::Overrides::new(),
+            props: vec![],
             undo: vec![],
             status: String::new(),
         }
@@ -1598,6 +1732,7 @@ mod tests {
             walls: WallOverrides::new(),
             stairs: BTreeSet::new(),
             floors: crate::floors::Overrides::new(),
+            props: vec![],
             undo: vec![],
             status: String::new(),
         };
@@ -1628,6 +1763,7 @@ mod tests {
             walls: WallOverrides::from([(edge, WallStyle::Door)]),
             stairs: BTreeSet::new(),
             floors: crate::floors::Overrides::new(),
+            props: vec![],
             undo: vec![],
             status: String::new(),
         });
@@ -1670,6 +1806,7 @@ mod tests {
             walls: WallOverrides::new(),
             stairs: BTreeSet::new(),
             floors: crate::floors::Overrides::new(),
+            props: vec![],
             undo: vec![],
             status: String::new(),
         };

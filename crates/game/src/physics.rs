@@ -71,7 +71,7 @@ impl CollisionWorld {
     pub fn from_level(level: &Snapshot, open_doors: &BTreeSet<Edge>) -> Result<Self, String> {
         let mut scene = Self::default();
         let mut cache = BTreeMap::<String, Vec<Part>>::new();
-        for placement in crate::floors::placements(level) {
+        for placement in crate::props::placements(level) {
             if placement.asset == "stairs_narrow" {
                 scene.add_stair_ramp(&placement)?;
                 continue;
@@ -181,6 +181,19 @@ fn read_model(asset: &str) -> Result<Vec<Part>, String> {
         read_node(node, Mat4::IDENTITY, &buffers, &mut parts)?;
     }
     Ok(parts)
+}
+
+pub fn model_bounds(asset: &str) -> Result<(Vec3, Vec3), String> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for part in read_model(asset)? {
+        for vertex in part.vertices {
+            let p = part.transform.transform_point3(vertex);
+            min = min.min(p);
+            max = max.max(p);
+        }
+    }
+    Ok((min, max))
 }
 
 fn read_node(
@@ -341,6 +354,7 @@ mod tests {
             walls: BTreeMap::new(),
             stairs: BTreeSet::new(),
             floors: crate::floors::Overrides::new(),
+            props: vec![],
         }
     }
     fn flat() -> CollisionWorld {

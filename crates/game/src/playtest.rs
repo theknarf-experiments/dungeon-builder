@@ -149,6 +149,8 @@ fn control_mode(
                 play.just_entered = true;
                 play.notice.clear();
                 tool.selected_floor = None;
+                tool.cancel_props();
+                tool.props_open = false;
                 tool.selected_wall = None;
                 tool.drag = None;
                 cursor.grab_mode = CursorGrabMode::Locked;
@@ -338,6 +340,7 @@ mod tests {
             walls: default(),
             stairs: default(),
             floors: default(),
+            props: vec![],
             status: String::new(),
         };
         let cell = Cell([0, 0, 0]);
@@ -367,7 +370,8 @@ mod tests {
                 crate::setup,
                 crate::setup_wall_highlight,
                 crate::setup_floor_highlight,
-                crate::floor_picker::setup,
+                crate::floor_picker::setup.after(crate::setup),
+                crate::prop_picker::setup,
             ),
         );
         app.add_systems(
@@ -381,10 +385,50 @@ mod tests {
                 crate::update_inspector,
                 crate::update_floor_inspector,
                 crate::floor_picker::update,
+                crate::prop_picker::update,
+                crate::props::preview,
             )
                 .chain(),
         );
         app.update();
+        let mut floor_panels = app
+            .world_mut()
+            .query_filtered::<Entity, With<crate::FloorPanelBackground>>();
+        let floor_panel = floor_panels.single(app.world()).unwrap();
+        let mut floor_labels=app.world_mut().query_filtered::<&ChildOf,Or<(With<crate::FloorSummary>,With<crate::floor_picker::Picker>)>>();
+        assert_eq!(
+            floor_labels.iter(app.world()).count(),
+            crate::floors::STYLES.len() + 2
+        );
+        assert!(
+            floor_labels
+                .iter(app.world())
+                .all(|p| p.parent() == floor_panel)
+        );
+        let before_props = app.world().resource::<Editor>().snapshot();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyP);
+        app.update();
+        assert!(app.world().resource::<RoomTool>().props_open);
+        assert!(app.world().resource::<RoomTool>().selected_floor.is_none());
+        let mut panel = app
+            .world_mut()
+            .query_filtered::<&Node, With<crate::prop_picker::Panel>>();
+        assert_eq!(panel.single(app.world()).unwrap().display, Display::Flex);
+        assert_eq!(app.world().resource::<Editor>().snapshot(), before_props);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyP);
+        app.update();
+        assert!(!app.world().resource::<RoomTool>().props_open);
+        assert_eq!(panel.single(app.world()).unwrap().display, Display::None);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::F5);
@@ -441,6 +485,7 @@ mod tests {
             walls: default(),
             stairs: default(),
             floors: default(),
+            props: vec![],
             status: String::new(),
         };
         let cell = Cell([0, 0, 0]);

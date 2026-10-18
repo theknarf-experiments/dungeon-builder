@@ -222,6 +222,7 @@ mod tests {
             walls: Default::default(),
             stairs: BTreeSet::new(),
             floors: Overrides::new(),
+            props: vec![],
             status: String::new(),
         }
     }

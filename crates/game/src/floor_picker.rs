@@ -1,4 +1,4 @@
-//! Contextual finish selection, shown only for existing room floors.
+//! Contextual floor type selection.
 use crate::*;
 #[derive(Component)]
 pub(crate) struct Picker(usize);
@@ -7,11 +7,12 @@ pub fn height() -> f32 {
     48. + floors::STYLES.len() as f32 * 28.
 }
 pub fn top(editor: &Editor, selection: FloorSelection) -> f32 {
-    88. + visible_floor_actions(editor, selection).len() as f32 * 36. + 16.
+    FLOOR_ACTION_TOP + visible_floor_actions(editor, selection).len() as f32 * 36. + 16.
 }
-pub fn setup(mut commands: Commands) {
+pub fn setup(mut commands: Commands, panel: Single<Entity, With<FloorPanelBackground>>) {
     for row in (0..floors::STYLES.len()).chain([HEADER]) {
         commands.spawn((
+            ChildOf(*panel),
             Picker(row),
             label("", 15.),
             Node {
@@ -23,6 +24,20 @@ pub fn setup(mut commands: Commands) {
             },
         ));
     }
+}
+pub fn click(editor: &mut Editor, tool: &mut RoomTool, cursor: Vec2) -> bool {
+    let Some(selection) = tool.selected_floor else {
+        return false;
+    };
+    let y = cursor.y - top(editor, selection);
+    if (32. ..32. + floors::STYLES.len() as f32 * 28.).contains(&y) {
+        let changed = editor.paint_floor(selection, ((y - 32.) / 28.) as usize);
+        if changed {
+            tool.cancel_props();
+        }
+        return changed;
+    }
+    false
 }
 pub fn update(
     editor: Res<Editor>,
@@ -37,30 +52,23 @@ pub fn update(
             continue;
         };
         node.display = Display::Flex;
+        color.0 = Color::srgb(0.9, 0.8, 0.5);
         let base = top(&editor, selection);
         if row.0 == HEADER {
             text.0 = "FLOOR TYPE".into();
             node.top = px(base);
-        } else {
-            let index = row.0;
-            let Some(style) = floors::STYLES.get(index) else {
-                node.display = Display::None;
-                continue;
-            };
-            let selected = selection
-                .cells()
-                .unwrap()
-                .iter()
-                .all(|c| floors::at(&editor.floors, *c).map_or(0, |(_, p)| p.style) == index);
-            text.0 = format!("{}{}", if selected { "● " } else { "  " }, style.label);
-            color.0 = if floors::paint(&level, selection, index).is_err() {
-                Color::srgb(0.35, 0.4, 0.46)
-            } else if selected {
-                Color::srgb(0.5, 0.85, 1.)
-            } else {
-                Color::srgb(0.9, 0.8, 0.5)
-            };
-            node.top = px(base + 32. + row.0 as f32 * 28.);
+            continue;
         }
+        let style = &floors::STYLES[row.0];
+        let selected = selection
+            .cells()
+            .unwrap()
+            .iter()
+            .all(|c| floors::at(&editor.floors, *c).map_or(0, |(_, p)| p.style) == row.0);
+        text.0 = format!("{}{}", if selected { "> " } else { "  " }, style.label);
+        if selected {
+            color.0 = Color::srgb(0.5, 0.85, 1.);
+        }
+        node.top = px(base + 32. + row.0 as f32 * 28.);
     }
 }
