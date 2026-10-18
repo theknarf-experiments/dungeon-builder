@@ -1,5 +1,5 @@
 use super::{Placement, Role};
-use crate::pack::Pack;
+use crate::pack::{Pack, StairStyleDef};
 use crate::walls::WallOverrides;
 use bevy::prelude::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,13 +103,151 @@ impl Edge {
     }
 }
 
-/// A one-cell ramp rising one `floor_step`. Rotation zero ascends toward -Z.
+/// A corner of a cell, by compass direction (north is -Z, east is +X). The
+/// indices run clockwise seen from above: NE = 0, SE = 1, SW = 2, NW = 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+pub enum Corner {
+    NE,
+    SE,
+    SW,
+    NW,
+}
+impl Corner {
+    pub const ALL: [Self; 4] = [Self::NE, Self::SE, Self::SW, Self::NW];
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+    /// The two cell sides (see [`Edge::side`]) meeting at this corner.
+    pub fn sides(self) -> [u8; 2] {
+        match self {
+            Self::NE => [0, 1],
+            Self::SE => [1, 2],
+            Self::SW => [2, 3],
+            Self::NW => [3, 0],
+        }
+    }
+    /// Unit direction from the cell centre toward the corner, as (x, z) signs.
+    pub fn sign(self) -> (f32, f32) {
+        match self {
+            Self::NE => (1., -1.),
+            Self::SE => (1., 1.),
+            Self::SW => (-1., 1.),
+            Self::NW => (-1., -1.),
+        }
+    }
+    /// Quarter turns (as placement rotations, each mapping +X to -Z) that move
+    /// a piece's corner `base` onto this corner.
+    pub fn turns_from(self, base: Corner) -> u8 {
+        (base.index() + 4 - self.index()) % 4
+    }
+    /// World position of this corner of `cell`, at the cell's height.
+    pub fn vertex(self, cell: Cell) -> Vec3 {
+        let (sx, sz) = self.sign();
+        cell.center() + Vec3::new(sx, 0., sz) * crate::pack::get().half_tile()
+    }
+    /// Protocol name: "ne", "se", "sw" or "nw".
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NE => "ne",
+            Self::SE => "se",
+            Self::SW => "sw",
+            Self::NW => "nw",
+        }
+    }
+    /// Parses a corner name (`ne`, `north-east`, `NorthEast`, ...); `none` or an
+    /// empty string is no corner. `None` means the text is not a corner.
+    pub fn parse(text: &str) -> Option<Option<Corner>> {
+        match crate::pack::normalize(text).as_str() {
+            "" | "none" => Some(None),
+            "ne" | "northeast" => Some(Some(Self::NE)),
+            "se" | "southeast" => Some(Some(Self::SE)),
+            "sw" | "southwest" => Some(Some(Self::SW)),
+            "nw" | "northwest" => Some(Some(Self::NW)),
+            _ => None,
+        }
+    }
+    /// The two edges of `cell` meeting at this corner.
+    pub fn edges(self, cell: Cell) -> [Edge; 2] {
+        self.sides().map(|side| Edge::side(cell, side))
+    }
+    /// The cells across this corner's two edges, then the diagonal neighbour.
+    pub fn neighbours(self, Cell([x, y, z]): Cell) -> [Cell; 3] {
+        let (sx, sz) = self.sign();
+        let (dx, dz) = (sx as i32, sz as i32);
+        [
+            Cell([x + dx, y, z]),
+            Cell([x, y, z + dz]),
+            Cell([x + dx, y, z + dz]),
+        ]
+    }
+}
+
+/// A stair style: an index into the pack's `stairs.styles`. Style 0 is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StairStyle(pub u16);
+
+impl StairStyle {
+    pub const DEFAULT: Self = Self(0);
+
+    /// Number of styles in the installed pack.
+    pub fn count() -> usize {
+        crate::pack::get().stair_styles().len()
+    }
+    /// Every style in editor order, starting with [`StairStyle::DEFAULT`].
+    pub fn all() -> impl ExactSizeIterator<Item = Self> {
+        // Validation caps the count at u16::MAX.
+        (0..Self::count()).map(|i| Self(i as u16))
+    }
+    pub fn get(i: usize) -> Option<Self> {
+        (i < Self::count()).then_some(Self(i as u16))
+    }
+    /// The style whose pack `id` is `id`.
+    #[cfg(test)]
+    pub fn named(id: &str) -> Option<Self> {
+        Self::all().find(|s| s.id() == id)
+    }
+    pub fn def(self) -> &'static StairStyleDef {
+        let styles = crate::pack::get().stair_styles();
+        styles.get(self.0 as usize).unwrap_or_else(|| {
+            panic!(
+                "stair style {} out of range for {} pack styles",
+                self.0,
+                styles.len()
+            )
+        })
+    }
+    pub fn id(self) -> &'static str {
+        &self.def().id
+    }
+    pub fn label(self) -> &'static str {
+        &self.def().label
+    }
+}
+
+/// The stair style named `id` in the installed pack; panics on an unknown id.
+#[cfg(test)]
+pub fn stair_style(id: &str) -> StairStyle {
+    StairStyle::named(id).unwrap_or_else(|| panic!("unknown stair style {id}"))
+}
+
+/// A stair rising one `floor_step` from `base`, the cell at its high end, over
+/// its style's `length` cells. Rotation zero ascends toward -Z.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Stair {
     pub base: Cell,
     pub rotation: u8,
+    /// Kept last so stairs of one style keep their order.
+    pub style: StairStyle,
 }
 impl Stair {
+    /// A stair of the default style.
+    pub fn new(base: Cell, rotation: u8) -> Self {
+        Self {
+            base,
+            rotation,
+            style: StairStyle::DEFAULT,
+        }
+    }
     pub fn direction(self) -> [i32; 2] {
         match self.rotation % 4 {
             0 => [0, -1],
@@ -118,33 +256,151 @@ impl Stair {
             _ => [1, 0],
         }
     }
-    pub fn required_cells(self) -> [Cell; 4] {
-        let Cell([x, y, z]) = self.base;
-        let [dx, dz] = self.direction();
-        let step = crate::pack::get().grid.floor_step;
-        [
-            self.base,
-            Cell([x - dx, y, z - dz]),
-            self.opening(),
-            Cell([x + dx, y + step, z + dz]),
-        ]
+    fn def(self) -> &'static StairStyleDef {
+        self.style.def()
     }
+    /// `cell` moved `steps` cells along the ascent.
+    fn along(self, Cell([x, y, z]): Cell, steps: i32) -> Cell {
+        let [dx, dz] = self.direction();
+        Cell([x + dx * steps, y, z + dz * steps])
+    }
+    /// The cells the stair stands on, from the base (high end) to the low end.
+    pub fn footprint(self) -> Vec<Cell> {
+        (0..self.def().length as i32)
+            .map(|i| self.along(self.base, -i))
+            .collect()
+    }
+    /// The floor cell in front of the stair's low end.
+    pub fn lower_landing(self) -> Cell {
+        self.along(self.base, -(self.def().length as i32))
+    }
+    /// The floor cell one storey up, beyond the stair's high end.
+    pub fn upper_landing(self) -> Cell {
+        let Cell([x, y, z]) = self.along(self.base, 1);
+        Cell([x, y + crate::pack::get().grid.floor_step, z])
+    }
+    /// The cell under the upper landing, on the stair's own storey.
+    pub fn high_lower(self) -> Cell {
+        self.along(self.base, 1)
+    }
+    /// The cell above the base, left without floor so the stair can reach up.
     pub fn opening(self) -> Cell {
         let Cell([x, y, z]) = self.base;
         Cell([x, y + crate::pack::get().grid.floor_step, z])
     }
-    pub fn placement(self, pack: &Pack) -> Placement {
+    /// The cells beside the footprint that a style with `clear_sides` overhangs.
+    pub fn sides(self) -> Vec<Cell> {
+        if !self.def().clear_sides {
+            return vec![];
+        }
         let [dx, dz] = self.direction();
-        let stairs = &pack.stairs;
-        let off = stairs.ascent_offset;
-        // The model's high end is local Z=0 and its low end is Z=tile.
+        self.footprint()
+            .into_iter()
+            .flat_map(|Cell([x, y, z])| [Cell([x - dz, y, z + dx]), Cell([x + dz, y, z - dx])])
+            .collect()
+    }
+    /// The cells one storey up beside the opening. A `clear_sides` model rises
+    /// through the upper floor over them as well as over the opening, so they
+    /// belong to the stairwell: they get no floor and stay clear of props,
+    /// spawn points, cut corners and other stairs.
+    pub fn upper_sides(self) -> Vec<Cell> {
+        if !self.def().clear_sides {
+            return vec![];
+        }
+        let [dx, dz] = self.direction();
+        let Cell([x, y, z]) = self.opening();
+        vec![Cell([x - dz, y, z + dx]), Cell([x + dz, y, z - dx])]
+    }
+    /// Whether the model overhangs its cells but by no more than a wall's half
+    /// depth while rising above the upper floor: the walls beside the opening
+    /// then stay up to hide the overhang.
+    fn walls_beside_opening(self) -> bool {
+        let def = self.def();
+        let pack = crate::pack::get();
+        !def.clear_sides
+            && def.width > tile() + 1e-3
+            && 2. * def.pick_half_height > pack.grid.floor_step as f32 + 1e-3
+    }
+    /// Cells beyond the base and the landings: the rest of the footprint and the sides.
+    pub fn extras(self) -> Vec<Cell> {
+        let mut cells = self.footprint().split_off(1);
+        cells.extend(self.sides());
+        cells
+    }
+    /// Every cell the stair needs: base, lower landing, opening and upper
+    /// landing, then the [`Stair::extras`].
+    pub fn required_cells(self) -> Vec<Cell> {
+        let mut cells = vec![
+            self.base,
+            self.lower_landing(),
+            self.opening(),
+            self.upper_landing(),
+        ];
+        cells.extend(self.extras());
+        cells
+    }
+    /// Every cell the stair claims: its [`Stair::required_cells`] and the
+    /// [`Stair::upper_sides`] of its stairwell.
+    pub fn reserved_cells(self) -> Vec<Cell> {
+        let mut cells = self.required_cells();
+        cells.extend(self.upper_sides());
+        cells
+    }
+    /// Whether `cell` gets no ordinary floor: the stair covers it or rises through it.
+    pub fn replaces_floor(self, cell: Cell) -> bool {
+        self.opening() == cell
+            || self.footprint().contains(&cell)
+            || self.upper_sides().contains(&cell)
+    }
+    /// Whether `cell` must stay clear of the spawn point.
+    pub fn blocks(self, cell: Cell) -> bool {
+        self.replaces_floor(cell) || self.sides().contains(&cell)
+    }
+    /// Model origin: `ascent_offset` from the base centre toward the ascent.
+    fn origin(self, ascent_offset: f32) -> Vec3 {
+        let [dx, dz] = self.direction();
+        self.base.center() + Vec3::new(dx as f32, 0., dz as f32) * ascent_offset
+    }
+    /// World-space box around the stair model, for picking and prop clearance.
+    pub fn world_bounds(self) -> (Vec3, Vec3) {
+        let def = self.def();
+        let rotation = bevy::prelude::Quat::from_rotation_y(
+            self.rotation as f32 * std::f32::consts::FRAC_PI_2,
+        );
+        let origin = self.origin(def.ascent_offset);
+        let w = def.width / 2.;
+        let mut min = Vec3::INFINITY;
+        let mut max = Vec3::NEG_INFINITY;
+        for corner in [
+            Vec3::new(-w, 0., 0.),
+            Vec3::new(w, 0., 0.),
+            Vec3::new(-w, 0., def.run),
+            Vec3::new(w, 0., def.run),
+        ] {
+            let p = origin + rotation * corner;
+            min = min.min(p);
+            max = max.max(p);
+        }
+        min.y = origin.y;
+        max.y = origin.y + 2. * def.pick_half_height;
+        (min, max)
+    }
+    pub fn placement(self, pack: &Pack) -> Placement {
+        let def = &pack.stair_styles()[self.style.0 as usize];
+        // The model's high end is local Z=0 and its low end is Z=run.
         placement(
-            &stairs.asset,
-            self.base.center() + Vec3::new(dx as f32 * off, 0., dz as f32 * off),
+            &def.asset,
+            self.origin(def.ascent_offset),
             self.rotation,
-            Role::Stair,
+            Role::Stair(self.style),
         )
     }
+}
+
+/// Whether `a` and `b` belong to one room. With no regions the whole floor plan
+/// is one room.
+fn same_room(regions: &Regions, a: Cell, b: Cell) -> bool {
+    regions.is_empty() || regions.iter().any(|r| r.contains(&a) && r.contains(&b))
 }
 
 pub type Regions = Vec<BTreeSet<Cell>>;
@@ -217,7 +473,11 @@ pub fn add_stair(
     if !cells.contains(&stair.base) {
         return Err("Place stairs on an existing room cell".into());
     }
-    if stair.rotation > 3 || stair.required_cells().iter().any(|c| !c.in_bounds()) {
+    if StairStyle::get(stair.style.0 as usize).is_none() {
+        return Err(format!("Unknown stair style {}", stair.style.0));
+    }
+    let required = stair.required_cells();
+    if stair.rotation > 3 || required.iter().any(|c| !c.in_bounds()) {
         return Err("Stair connection is outside level bounds".into());
     }
     if stairs.iter().any(|s| s.base == stair.base) {
@@ -225,48 +485,84 @@ pub fn add_stair(
             "Stairs already exist here; select their floor cells and remove them first".into(),
         );
     }
-    // Do not turn an existing stair's landing into another stairwell.
+    // Do not turn an existing stair's landing into another stairwell, and keep
+    // the cells a long or wide stair covers out of other connections.
+    let extras = stair.extras();
+    let reserved = stair.reserved_cells();
     if stairs.iter().any(|s| {
-        s.required_cells().iter().any(|c| *c == stair.opening())
-            || stair.required_cells().iter().any(|c| *c == s.opening())
+        let theirs = s.required_cells();
+        let theirs_reserved = s.reserved_cells();
+        theirs.contains(&stair.opening())
+            || required.contains(&s.opening())
+            || extras.iter().any(|c| theirs.contains(c))
+            || s.extras().iter().any(|c| required.contains(c))
+            || stair
+                .upper_sides()
+                .iter()
+                .any(|c| theirs_reserved.contains(c))
+            || s.upper_sides().iter().any(|c| reserved.contains(c))
     }) {
         return Err("Stairwell overlaps another connection".into());
     }
+    let footprint = stair.footprint();
+    if footprint[1..]
+        .iter()
+        .any(|c| !cells.contains(c) || !same_room(regions, stair.base, *c))
+    {
+        return Err("Long stairs need room floor behind their base cell".into());
+    }
+    if stair
+        .sides()
+        .iter()
+        .any(|c| !cells.contains(c) || !same_room(regions, stair.base, *c))
+    {
+        return Err("Wide stairs need room floor on both sides in the same room".into());
+    }
     normalize_regions(cells, regions);
-    let required = stair.required_cells();
     let lower_region = regions
         .iter()
         .position(|r| r.contains(&stair.base))
-        .unwrap();
-    if !cells.contains(&required[1]) {
-        regions[lower_region].insert(required[1]);
+        .ok_or("Stair base is not in a room")?;
+    let lower = stair.lower_landing();
+    if !cells.contains(&lower) {
+        regions[lower_region].insert(lower);
     }
+    let (opening, upper) = (stair.opening(), stair.upper_landing());
     let upper_region = regions
         .iter()
-        .position(|r| r.contains(&required[2]) || r.contains(&required[3]));
+        .position(|r| r.contains(&opening) || r.contains(&upper));
     let upper_region = upper_region.unwrap_or_else(|| {
         regions.push(BTreeSet::new());
         regions.len() - 1
     });
-    for cell in [required[2], required[3]] {
+    for cell in [opening, upper] {
         if !cells.contains(&cell) {
             regions[upper_region].insert(cell);
         }
     }
-    cells.extend(stair.required_cells());
+    cells.extend(required);
     stairs.insert(stair);
     Ok(())
 }
 
+/// Drops stairs that lost a cell they need and wall overrides on edges that no
+/// longer carry a wall. `cut` lists edges opened by cut floor corners.
 pub fn prune_connections(
     cells: &BTreeSet<Cell>,
     overrides: &mut WallOverrides,
     stairs: &mut BTreeSet<Stair>,
     regions: &Regions,
+    cut: &BTreeSet<Edge>,
 ) {
-    stairs.retain(|stair| stair.required_cells().iter().all(|c| cells.contains(c)));
+    stairs.retain(|stair| {
+        stair.required_cells().iter().all(|c| cells.contains(c))
+            && stair
+                .extras()
+                .iter()
+                .all(|c| same_room(regions, stair.base, *c))
+    });
     let walls = wall_edges(cells, regions, stairs);
-    overrides.retain(|edge, _| walls.contains(edge));
+    overrides.retain(|edge, _| walls.contains(edge) && !cut.contains(edge));
 }
 
 pub fn rectangle(a: Cell, b: Cell) -> Option<Vec<Cell>> {
@@ -328,16 +624,43 @@ pub fn wall_edges(
     stairs: &BTreeSet<Stair>,
 ) -> BTreeSet<Edge> {
     let mut edges = boundary(cells, regions);
+    // A slightly wider model rises through the upper floor at the opening's
+    // sides; walls there hide that overhang. Another stair's opening still wins.
+    for stair in stairs.iter().filter(|s| s.walls_beside_opening()) {
+        let opening = stair.opening();
+        let [dx, dz] = stair.direction();
+        let Cell([x, y, z]) = opening;
+        for side in [Cell([x - dz, y, z + dx]), Cell([x + dz, y, z - dx])] {
+            let middle = (opening.center() + side.center()) / 2.;
+            edges.insert(Edge::nearest(middle, y));
+        }
+    }
     for stair in stairs {
-        let required = stair.required_cells();
+        let footprint = stair.footprint();
+        let low = footprint[footprint.len() - 1];
+        let opening = stair.opening();
         // Open the lower wall at the high end too: its cap otherwise catches the
         // capsule before the character's feet reach the upper landing.
-        let high_lower = Cell([required[3].0[0], required[0].0[1], required[3].0[2]]);
-        for (a, b) in [
-            (required[0], required[1]),
-            (required[0], high_lower),
-            (required[2], required[3]),
-        ] {
+        let mut open = vec![
+            (low, stair.lower_landing()),
+            (stair.base, stair.high_lower()),
+            (opening, stair.upper_landing()),
+        ];
+        let [dx, dz] = stair.direction();
+        let Cell([x, y, z]) = opening;
+        // A longer stair passes under the opening's low edge, where a wall
+        // would stand in the climber's way.
+        if footprint.len() > 1 {
+            open.push((opening, Cell([x - dx, y, z - dz])));
+        }
+        // A model wider than its cell reaches over the opening's neighbours, so
+        // no wall or railing may stand across its top.
+        if stair.def().clear_sides {
+            open.push((opening, Cell([x - dz, y, z + dx])));
+            open.push((opening, Cell([x + dz, y, z - dx])));
+        }
+
+        for (a, b) in open {
             let middle = (a.center() + b.center()) / 2.;
             edges.remove(&Edge::nearest(middle, a.0[1]));
         }
@@ -355,24 +678,34 @@ pub fn placements(
     stairs: &BTreeSet<Stair>,
     regions: &Regions,
 ) -> Vec<Placement> {
-    placements_with(crate::pack::get(), cells, overrides, stairs, regions)
+    placements_with(
+        crate::pack::get(),
+        cells,
+        overrides,
+        stairs,
+        regions,
+        &BTreeSet::new(),
+    )
 }
 
 /// [`placements`] with the junction and stair models of `pack`. Geometry still
-/// follows the installed global pack's grid.
+/// follows the installed global pack's grid. Edges in `cut` (opened by cut
+/// floor corners) carry no wall at all.
 pub(crate) fn placements_with(
     pack: &Pack,
     cells: &BTreeSet<Cell>,
     overrides: &WallOverrides,
     stairs: &BTreeSet<Stair>,
     regions: &Regions,
+    cut: &BTreeSet<Edge>,
 ) -> Vec<Placement> {
     let mut objects = Vec::new();
     let mut junctions: BTreeMap<Cell, u8> = BTreeMap::new();
-    for edge in wall_edges(cells, regions, stairs)
-        .iter()
-        .filter(|edge| !overrides.contains_key(edge))
-    {
+    let edges: BTreeSet<Edge> = wall_edges(cells, regions, stairs)
+        .into_iter()
+        .filter(|edge| !cut.contains(edge))
+        .collect();
+    for edge in edges.iter().filter(|edge| !overrides.contains_key(edge)) {
         let [a, b] = edge.ends();
         let (forward, backward) = if edge.axis == 0 { (1, 4) } else { (2, 8) };
         *junctions.entry(a).or_default() |= forward;
@@ -398,7 +731,6 @@ pub(crate) fn placements_with(
             Role::Junction,
         ));
     }
-    let edges = wall_edges(cells, regions, stairs);
     objects.extend(
         overrides
             .iter()
@@ -494,7 +826,14 @@ mod tests {
             .into_iter()
             .collect();
         let none = (WallOverrides::new(), BTreeSet::new(), vec![]);
-        let p = placements_with(&fixture, &cells, &none.0, &none.1, &none.2);
+        let p = placements_with(
+            &fixture,
+            &cells,
+            &none.0,
+            &none.1,
+            &none.2,
+            &BTreeSet::new(),
+        );
         let kaykit = placements(&cells, &none.0, &none.1, &none.2);
         assert_eq!(p.iter().filter(|p| p.asset == "j_corner").count(), 4);
         assert_eq!(p.iter().filter(|p| p.asset == "j_straight").count(), 8);
@@ -594,6 +933,47 @@ mod tests {
         assert_eq!(p.iter().filter(|p| p.asset == "wall_corner").count(), 3);
     }
     #[test]
+    fn cut_edges_end_their_neighbours_with_half_walls() {
+        let cells: BTreeSet<_> = rectangle(Cell([0, 0, 0]), Cell([2, 0, 1]))
+            .unwrap()
+            .into_iter()
+            .collect();
+        let cell = Cell([2, 0, 0]);
+        let cut = BTreeSet::from(Corner::NE.edges(cell));
+        let p = placements_with(
+            crate::pack::get(),
+            &cells,
+            &WallOverrides::new(),
+            &BTreeSet::new(),
+            &vec![],
+            &cut,
+        );
+        let vertex = vertex_position(Cell([3, 0, 0]));
+        assert!(
+            !p.iter()
+                .any(|p| Vec3::from_array(p.position).distance(vertex) < 1e-4),
+            "a junction stands at the cut vertex"
+        );
+        assert_eq!(p.iter().filter(|p| p.asset == "wall_corner").count(), 3);
+        assert_eq!(p.iter().filter(|p| p.asset == "wall_half").count(), 2);
+        // The far ends of the two opened edges.
+        for end in [Cell([2, 0, 0]), Cell([3, 0, 1])] {
+            let at = vertex_position(end);
+            let here: Vec<_> = p
+                .iter()
+                .filter(|p| Vec3::from_array(p.position).distance(at) < 1e-4)
+                .collect();
+            assert_eq!(here.len(), 1, "{end:?}");
+            assert_eq!(here[0].asset, "wall_half", "{end:?}");
+        }
+        // Overrides on a cut edge are pruned.
+        let mut overrides =
+            WallOverrides::from([(Edge::side(cell, 1), crate::walls::style("Door"))]);
+        prune_connections(&cells, &mut overrides, &mut BTreeSet::new(), &vec![], &cut);
+        assert!(overrides.is_empty());
+    }
+
+    #[test]
     fn room_edits_remove_only_overrides_without_a_surviving_wall() {
         let mut cells = BTreeSet::new();
         let mut regions = vec![];
@@ -608,7 +988,13 @@ mod tests {
             (exterior, crate::walls::style("Grate")),
         ]);
         edit_room(&mut cells, &mut regions, b, b, true).unwrap();
-        prune_connections(&cells, &mut overrides, &mut BTreeSet::new(), &regions);
+        prune_connections(
+            &cells,
+            &mut overrides,
+            &mut BTreeSet::new(),
+            &regions,
+            &BTreeSet::new(),
+        );
         assert_eq!(
             overrides,
             WallOverrides::from([(shared, crate::walls::style("Pillar"))])
@@ -619,7 +1005,7 @@ mod tests {
     fn stairs_in_all_directions_have_landings_and_an_open_upper_floor() {
         for rotation in 0..4 {
             let base = Cell([0, 0, 0]);
-            let stair = Stair { base, rotation };
+            let stair = Stair::new(base, rotation);
             let mut cells = BTreeSet::from([base]);
             let mut stairs = BTreeSet::new();
             add_stair(&mut cells, &mut stairs, stair, &mut vec![]).unwrap();
@@ -639,17 +1025,339 @@ mod tests {
             assert!(bottom.distance((required[0].center() + required[1].center()) / 2.) < 0.001);
         }
     }
+    /// A room covering every cell `stair` stands on or beside, plus its lower landing.
+    fn room_for(stair: Stair) -> BTreeSet<Cell> {
+        let mut cells: Vec<_> = stair.footprint();
+        cells.extend(stair.sides());
+        cells.push(stair.lower_landing());
+        let (min_x, max_x) = cells.iter().fold((i32::MAX, i32::MIN), |(a, b), c| {
+            (a.min(c.0[0]), b.max(c.0[0]))
+        });
+        let (min_z, max_z) = cells.iter().fold((i32::MAX, i32::MIN), |(a, b), c| {
+            (a.min(c.0[2]), b.max(c.0[2]))
+        });
+        let y = stair.base.0[1];
+        rectangle(Cell([min_x, y, min_z]), Cell([max_x, y, max_z]))
+            .unwrap()
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn every_style_meets_its_landings_in_every_direction() {
+        let tile = tile();
+        for style in StairStyle::all() {
+            for rotation in 0..4 {
+                let stair = Stair {
+                    style,
+                    ..Stair::new(Cell([0, 0, 0]), rotation)
+                };
+                let mut cells = room_for(stair);
+                let mut stairs = BTreeSet::new();
+                add_stair(&mut cells, &mut stairs, stair, &mut vec![])
+                    .unwrap_or_else(|e| panic!("{}: {e}", style.id()));
+                let p = stair.placement(crate::pack::get());
+                assert_eq!(p.role, Role::Stair(style));
+                assert_eq!(p.asset, style.def().asset);
+                let turn = bevy::prelude::Quat::from_rotation_y(
+                    rotation as f32 * std::f32::consts::FRAC_PI_2,
+                );
+                let [dx, dz] = stair.direction();
+                let dir = Vec3::new(dx as f32, 0., dz as f32);
+                let origin = Vec3::from_array(p.position);
+                // The high end meets the base's high edge one storey up; the low
+                // end lies `run` behind it on the base storey.
+                let edge = stair.base.center() + dir * tile / 2.;
+                let top = origin + turn * Vec3::new(0., 4., 0.);
+                let bottom = origin + turn * Vec3::new(0., 0., style.def().run);
+                assert!(top.distance(edge + Vec3::Y * 4.) < 0.001, "{}", style.id());
+                assert!(
+                    bottom.distance(edge - dir * style.def().run) < 0.001,
+                    "{}",
+                    style.id()
+                );
+                let (min, max) = stair.world_bounds();
+                let size = max - min;
+                let (across, along) = if rotation % 2 == 0 {
+                    (size.x, size.z)
+                } else {
+                    (size.z, size.x)
+                };
+                assert!((along - style.def().run).abs() < 0.001, "{}", style.id());
+                assert!((across - style.def().width).abs() < 0.001, "{}", style.id());
+                // The model reaches every footprint cell's centre.
+                for cell in stair.footprint() {
+                    let c = cell.center();
+                    let inside = |v: f32, lo: f32, hi: f32| v >= lo - 0.001 && v <= hi + 0.001;
+                    assert!(inside(c.x, min.x, max.x) && inside(c.z, min.z, max.z));
+                }
+                assert!(!floor_cells(&cells, &stairs).contains(&stair.opening()));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_stairs_keep_their_bounds_and_cells() {
+        let stair = Stair::new(Cell([2, 0, 3]), 1);
+        assert_eq!(stair.footprint(), vec![stair.base]);
+        assert!(stair.extras().is_empty());
+        assert_eq!(
+            stair.required_cells(),
+            vec![
+                Cell([2, 0, 3]),
+                Cell([3, 0, 3]),
+                Cell([2, 4, 3]),
+                Cell([1, 4, 3])
+            ]
+        );
+        let (min, max) = stair.world_bounds();
+        let c = stair.base.center();
+        assert!(min.distance(c + Vec3::new(-2., 0., -2.)) < 1e-5, "{min}");
+        assert!(max.distance(c + Vec3::new(2., 5.1, 2.)) < 1e-5, "{max}");
+    }
+
+    #[test]
+    fn long_stairs_need_their_second_cell_and_land_behind_it() {
+        let long = stair_style("Long");
+        let stair = Stair {
+            style: long,
+            ..Stair::new(Cell([0, 0, 0]), 0)
+        };
+        assert_eq!(stair.footprint(), vec![Cell([0, 0, 0]), Cell([0, 0, 1])]);
+        assert_eq!(stair.lower_landing(), Cell([0, 0, 2]));
+        let mut cells = BTreeSet::from([stair.base]);
+        let mut stairs = BTreeSet::new();
+        assert_eq!(
+            add_stair(&mut cells, &mut stairs, stair, &mut vec![]),
+            Err("Long stairs need room floor behind their base cell".into())
+        );
+        assert_eq!(cells.len(), 1);
+        // A second cell in another room does not count.
+        let mut cells = BTreeSet::new();
+        let mut regions = vec![];
+        edit_room(&mut cells, &mut regions, stair.base, stair.base, false).unwrap();
+        let behind = Cell([0, 0, 1]);
+        edit_room(&mut cells, &mut regions, behind, behind, false).unwrap();
+        assert!(add_stair(&mut cells, &mut stairs, stair, &mut regions).is_err());
+        let mut cells = BTreeSet::from([stair.base, behind]);
+        add_stair(&mut cells, &mut stairs, stair, &mut vec![]).unwrap();
+        assert!(cells.contains(&Cell([0, 0, 2])));
+        assert_eq!(cells.len(), 5);
+        // The low end opens onto the landing behind the second cell, not the first.
+        let edges = wall_edges(&cells, &vec![], &stairs);
+        assert!(!edges.contains(&Edge::side(Cell([0, 0, 1]), 2)));
+        assert!(!edges.contains(&Edge::side(Cell([0, 0, 0]), 0)));
+        assert!(!edges.contains(&Edge::side(stair.opening(), 0)));
+        // The stair passes under the opening's low edge, so no wall stands there.
+        assert!(!edges.contains(&Edge::side(stair.opening(), 2)));
+        assert!(edges.contains(&Edge::side(stair.opening(), 1)));
+        let floors = floor_cells(&cells, &stairs);
+        assert!(!floors.contains(&stair.opening()));
+        // Erasing the second cell prunes the stair.
+        cells.remove(&behind);
+        prune_connections(
+            &cells,
+            &mut WallOverrides::new(),
+            &mut stairs,
+            &vec![],
+            &BTreeSet::new(),
+        );
+        assert!(stairs.is_empty());
+    }
+
+    #[test]
+    fn wide_stairs_need_both_sides_in_their_room_and_open_the_upper_sides() {
+        let wide = stair_style("Wide");
+        let stair = Stair {
+            style: wide,
+            ..Stair::new(Cell([1, 0, 1]), 0)
+        };
+        assert_eq!(
+            BTreeSet::from_iter(stair.sides()),
+            BTreeSet::from([Cell([0, 0, 1]), Cell([2, 0, 1])])
+        );
+        let wide_error = Err("Wide stairs need room floor on both sides in the same room".into());
+        // Missing a side cell.
+        let mut cells: BTreeSet<_> = rectangle(Cell([1, 0, 1]), Cell([2, 0, 2]))
+            .unwrap()
+            .into_iter()
+            .collect();
+        let mut stairs = BTreeSet::new();
+        assert_eq!(
+            add_stair(&mut cells, &mut stairs, stair, &mut vec![]),
+            wide_error
+        );
+        // A side cell across a room boundary.
+        let mut cells = BTreeSet::new();
+        let mut regions = vec![];
+        edit_room(
+            &mut cells,
+            &mut regions,
+            Cell([1, 0, 0]),
+            Cell([2, 0, 2]),
+            false,
+        )
+        .unwrap();
+        edit_room(
+            &mut cells,
+            &mut regions,
+            Cell([0, 0, 0]),
+            Cell([0, 0, 2]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            add_stair(&mut cells, &mut stairs, stair, &mut regions),
+            wide_error
+        );
+        // Inside one room it fits, and no wall stands across its top.
+        let mut cells: BTreeSet<_> = rectangle(Cell([0, 0, 0]), Cell([2, 0, 2]))
+            .unwrap()
+            .into_iter()
+            .collect();
+        add_stair(&mut cells, &mut stairs, stair, &mut vec![]).unwrap();
+        let edges = wall_edges(&cells, &vec![], &stairs);
+        assert!(!edges.contains(&Edge::side(stair.opening(), 1)));
+        assert!(!edges.contains(&Edge::side(stair.opening(), 3)));
+        // A narrow stair keeps those edges.
+        let narrow: BTreeSet<_> = [Stair::new(stair.base, 0)].into();
+        let edges = wall_edges(&cells, &vec![], &narrow);
+        assert!(edges.contains(&Edge::side(stair.opening(), 1)));
+        // Erasing a side cell prunes the stair.
+        cells.remove(&Cell([2, 0, 1]));
+        prune_connections(
+            &cells,
+            &mut WallOverrides::new(),
+            &mut stairs,
+            &vec![],
+            &BTreeSet::new(),
+        );
+        assert!(stairs.is_empty());
+    }
+
+    #[test]
+    fn wider_stairs_keep_the_upper_floor_beside_their_opening_clear() {
+        // Ground and upper rooms 3 wide, with the stair in the middle column.
+        let level = |stair: Stair| {
+            let mut cells: BTreeSet<_> = rectangle(Cell([0, 0, 0]), Cell([2, 0, 2]))
+                .unwrap()
+                .into_iter()
+                .chain(rectangle(Cell([0, 4, 0]), Cell([2, 4, 1])).unwrap())
+                .collect();
+            let mut regions = vec![];
+            normalize_regions(&cells, &mut regions);
+            let mut stairs = BTreeSet::new();
+            add_stair(&mut cells, &mut stairs, stair, &mut regions).unwrap();
+            (cells, regions, stairs)
+        };
+        let base = Cell([1, 0, 1]);
+        let beside = [Cell([0, 4, 1]), Cell([2, 4, 1])];
+        let side_edges = [
+            Edge::side(Cell([1, 4, 1]), 1),
+            Edge::side(Cell([1, 4, 1]), 3),
+        ];
+
+        // Wide: the upper cells beside the opening join the stairwell.
+        let wide = Stair {
+            style: stair_style("Wide"),
+            ..Stair::new(base, 0)
+        };
+        assert_eq!(
+            BTreeSet::from_iter(wide.upper_sides()),
+            BTreeSet::from(beside)
+        );
+        for cell in beside {
+            assert!(wide.replaces_floor(cell) && wide.blocks(cell), "{cell:?}");
+            assert!(wide.reserved_cells().contains(&cell));
+            assert!(!wide.required_cells().contains(&cell));
+        }
+        let (cells, regions, stairs) = level(wide);
+        let edges = wall_edges(&cells, &regions, &stairs);
+        assert!(side_edges.iter().all(|e| !edges.contains(e)));
+
+        // Stone and Long overhang by half a unit: walls beside the opening hide it.
+        for id in ["Stone", "Long"] {
+            let stair = Stair {
+                style: stair_style(id),
+                ..Stair::new(base, 0)
+            };
+            assert!(stair.upper_sides().is_empty(), "{id}");
+            assert!(beside.iter().all(|c| !stair.replaces_floor(*c)), "{id}");
+            let (cells, regions, stairs) = level(stair);
+            let edges = wall_edges(&cells, &regions, &stairs);
+            assert!(side_edges.iter().all(|e| edges.contains(e)), "{id}");
+        }
+        // Narrow, Wood and Walled stay below the upper floor or inside their cell.
+        for id in ["Narrow", "Wood", "Walled"] {
+            let stair = Stair {
+                style: stair_style(id),
+                ..Stair::new(base, 0)
+            };
+            let (cells, regions, stairs) = level(stair);
+            let edges = wall_edges(&cells, &regions, &stairs);
+            assert!(side_edges.iter().all(|e| !edges.contains(e)), "{id}");
+        }
+
+        // Another stair may not stand in the wide stairwell or use it as a landing.
+        let (mut cells, mut regions, mut stairs) = level(wide);
+        let error = Err("Stairwell overlaps another connection".into());
+        let upstairs = Stair::new(Cell([0, 4, 1]), 0);
+        assert_eq!(
+            add_stair(&mut cells, &mut stairs, upstairs, &mut regions),
+            error
+        );
+        let landing_beside = Stair::new(Cell([2, 4, 0]), 0);
+        assert_eq!(landing_beside.lower_landing(), Cell([2, 4, 1]));
+        assert_eq!(
+            add_stair(&mut cells, &mut stairs, landing_beside, &mut regions),
+            error
+        );
+        assert_eq!(stairs.len(), 1);
+    }
+
+    #[test]
+    fn extra_stair_cells_conflict_with_other_stairs() {
+        let mut cells: BTreeSet<_> = rectangle(Cell([0, 0, 0]), Cell([3, 0, 3]))
+            .unwrap()
+            .into_iter()
+            .collect();
+        let mut stairs = BTreeSet::new();
+        let long = Stair {
+            style: stair_style("Long"),
+            ..Stair::new(Cell([1, 0, 1]), 0)
+        };
+        add_stair(&mut cells, &mut stairs, long, &mut vec![]).unwrap();
+        // A narrow stair whose landing is the long stair's second cell.
+        let error = Err("Stairwell overlaps another connection".into());
+        let landing_on_second = Stair::new(Cell([0, 0, 2]), 1);
+        assert_eq!(landing_on_second.lower_landing(), Cell([1, 0, 2]));
+        assert_eq!(
+            add_stair(&mut cells, &mut stairs, landing_on_second, &mut vec![]),
+            error
+        );
+        // A wide stair whose side is the long stair's base.
+        let wide = Stair {
+            style: stair_style("Wide"),
+            ..Stair::new(Cell([2, 0, 1]), 0)
+        };
+        assert_eq!(add_stair(&mut cells, &mut stairs, wide, &mut vec![]), error);
+        assert_eq!(stairs.len(), 1);
+    }
+
     #[test]
     fn erased_landings_prune_stairs_and_restore_the_upper_floor() {
-        let stair = Stair {
-            base: Cell([0, 0, 0]),
-            rotation: 0,
-        };
+        let stair = Stair::new(Cell([0, 0, 0]), 0);
         let mut cells = BTreeSet::from([stair.base]);
         let mut stairs = BTreeSet::new();
         add_stair(&mut cells, &mut stairs, stair, &mut vec![]).unwrap();
         cells.remove(&stair.required_cells()[1]);
-        prune_connections(&cells, &mut WallOverrides::new(), &mut stairs, &vec![]);
+        prune_connections(
+            &cells,
+            &mut WallOverrides::new(),
+            &mut stairs,
+            &vec![],
+            &BTreeSet::new(),
+        );
         assert!(stairs.is_empty());
         assert!(floor_cells(&cells, &stairs).contains(&stair.opening()));
     }
@@ -728,6 +1436,48 @@ mod tests {
         .unwrap();
         assert_eq!(regions.len(), 1);
         assert!(valid_regions(&cells, &regions));
+    }
+
+    #[test]
+    fn corners_name_their_edges_neighbours_and_turns() {
+        let c = Cell([2, 0, 5]);
+        assert_eq!(Corner::NE.edges(c), [Edge::side(c, 0), Edge::side(c, 1)]);
+        assert_eq!(Corner::SW.edges(c), [Edge::side(c, 2), Edge::side(c, 3)]);
+        for corner in Corner::ALL {
+            let (sx, sz) = corner.sign();
+            let vertex = corner.vertex(c);
+            assert_eq!(vertex, c.center() + Vec3::new(sx, 0., sz) * tile() / 2.);
+            // Both edges touch the corner's vertex.
+            for edge in corner.edges(c) {
+                let half = if edge.axis == 0 { Vec3::X } else { Vec3::Z } * tile() / 2.;
+                let ends = [edge.center() - half, edge.center() + half];
+                assert!(ends.iter().any(|e| e.distance(vertex) < 1e-5), "{corner:?}");
+            }
+            // Each neighbour lies on the corner's side of the cell.
+            for n in corner.neighbours(c) {
+                let d = n.center() - c.center();
+                assert!(d.x * sx >= 0. && d.z * sz >= 0. && d != Vec3::ZERO);
+            }
+            assert_eq!(Corner::parse(corner.name()), Some(Some(corner)));
+        }
+        assert_eq!(Corner::parse("North-East"), Some(Some(Corner::NE)));
+        assert_eq!(Corner::parse("none"), Some(None));
+        assert_eq!(Corner::parse("up"), None);
+        for base in Corner::ALL {
+            for target in Corner::ALL {
+                let turns = target.turns_from(base);
+                let rotation = bevy::prelude::Quat::from_rotation_y(
+                    turns as f32 * std::f32::consts::FRAC_PI_2,
+                );
+                let (bx, bz) = base.sign();
+                let (tx, tz) = target.sign();
+                let moved = rotation * Vec3::new(bx, 0., bz);
+                assert!(
+                    moved.distance(Vec3::new(tx, 0., tz)) < 1e-5,
+                    "{base:?} -> {target:?} by {turns}"
+                );
+            }
+        }
     }
 
     #[test]

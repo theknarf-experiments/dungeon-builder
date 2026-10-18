@@ -68,26 +68,97 @@
             (id: "Railing", label: "Railing", asset: "barrier"),
         ],
     ),
-    // The stair is one model spanning one tile and rising one `floor_step`.
-    // Unrotated, its high end is at local Z=0 and its low end at Z=tile; the
-    // origin sits `ascent_offset` from the base cell centre toward the ascent.
-    // `under_floor` is laid beneath it. `pick_half_height` is half the model's
-    // height. `ramp` replaces the stair mesh for collision with a smooth slope
-    // in the model's local space, rising `grid.floor_step` over `grid.tile`:
-    // a tread between +-tread_half_width, rails out to +-half_width, lifted by
-    // tread_lift / rail_lift above the slope line, with its underside at `bottom`.
+    // Every stair rises one `floor_step`. `under_floor` is laid beneath each
+    // cell a stair covers. `styles` lists the stair models in editor order;
+    // a style's index and `id` are its protocol name, so the list is
+    // append-only and the first entry is the default. Each style:
+    //   asset:            the model. Unrotated, its high end is at local Z=0,
+    //                     its low end at Z=run, and it is centred on local X.
+    //   length:           cells covered along the ascent (default 1). The
+    //                     base cell is the high one; the others lie behind it,
+    //                     and the lower landing is behind the last of them.
+    //   width:            model width across the ascent (default tile).
+    //   run:              model length along Z (default length * tile); more
+    //                     than (length - 1) * tile and at most length * tile.
+    //   ascent_offset:    model origin's distance from the base cell centre
+    //                     toward the ascent (default tile / 2, so the high end
+    //                     meets the upper landing's edge).
+    //   pick_half_height: half the model's height, for mouse picking.
+    //   clear_sides:      the model overhangs its cells by more than
+    //                     walls.pick_half_depth, so the cells beside it must be
+    //                     floor of the same room, kept clear of props and walls,
+    //                     and the upper cells beside the opening get no floor.
+    //                     A smaller overhang keeps walls beside the opening.
+    //   ramp:             replaces the stair mesh for collision with a smooth
+    //                     slope rising floor_step over `run`: a tread between
+    //                     +-tread_half_width, rails out to +-half_width, lifted
+    //                     by tread_lift / rail_lift above the slope line, with
+    //                     the underside at `bottom`. `rail_height` makes the
+    //                     rails flat-topped side walls of that height instead.
+    //                     Without a ramp the stair collides with its mesh.
     stairs: (
-        asset: "stairs_narrow",
         under_floor: "floor_tile_large",
-        ascent_offset: 2.0,
-        pick_half_height: 2.55,
-        ramp: Some((
-            half_width: 2.0,
-            tread_half_width: 1.15,
-            tread_lift: 0.05,
-            rail_lift: 1.1,
-            bottom: -0.1,
-        )),
+        styles: [
+            (
+                id: "Narrow",
+                label: "Narrow stairs",
+                asset: "stairs_narrow",
+                ascent_offset: Some(2.0),
+                pick_half_height: 2.55,
+                ramp: Some((half_width: 2.0, tread_half_width: 1.15, tread_lift: 0.05, rail_lift: 1.1, bottom: -0.1)),
+            ),
+            // Treads +-1.75 between rails out to +-2.5; the 0.5 overhang sits
+            // inside the neighbouring walls, which stand beside the opening too.
+            (
+                id: "Stone",
+                label: "Stone stairs",
+                asset: "stairs",
+                width: Some(5.0),
+                pick_half_height: 2.55,
+                ramp: Some((half_width: 2.5, tread_half_width: 1.65, tread_lift: 0.05, rail_lift: 1.1, bottom: -0.1)),
+            ),
+            // Treads +-2.75 with rails out to +-3.5, over the cells beside it.
+            (
+                id: "Wide",
+                label: "Wide stairs",
+                asset: "stairs_wide",
+                width: Some(7.0),
+                clear_sides: true,
+                pick_half_height: 2.55,
+                ramp: Some((half_width: 3.5, tread_half_width: 2.65, tread_lift: 0.05, rail_lift: 1.1, bottom: -0.1)),
+            ),
+            // Rises 4 over 8: two cells.
+            (
+                id: "Long",
+                label: "Long stairs",
+                asset: "stairs_long",
+                length: Some(2),
+                width: Some(5.0),
+                pick_half_height: 2.55,
+                ramp: Some((half_width: 2.5, tread_half_width: 1.65, tread_lift: 0.05, rail_lift: 1.1, bottom: -0.1)),
+            ),
+            // Rises 4 over 6, so it covers two cells and ends on flat floor;
+            // its top tread (4.05) is level with the upper landing.
+            (
+                id: "Wood",
+                label: "Wooden stairs",
+                asset: "stairs_wood",
+                length: Some(2),
+                run: Some(6.0),
+                width: Some(3.3),
+                pick_half_height: 2.025,
+                ramp: Some((half_width: 1.65, tread_half_width: 1.35, tread_lift: 0.05, rail_lift: 0.5, bottom: -0.1)),
+            ),
+            // Full-height side walls at +-1.5..2.5 enclose the treads.
+            (
+                id: "Walled",
+                label: "Walled stairs",
+                asset: "stairs_walled",
+                width: Some(5.0),
+                pick_half_height: 2.0,
+                ramp: Some((half_width: 2.5, tread_half_width: 1.4, tread_lift: 0.05, rail_lift: 1.1, rail_height: Some(4.0), bottom: -0.1)),
+            ),
+        ],
     ),
     // Door wall models contain a leaf node whose name ends with `leaf_suffix`;
     // it swings `open_quarter_turns` quarter turns about its own pivot (negative
@@ -105,6 +176,17 @@
     //           cells in one room fits, else a tile-sized `single` model.
     //   Single: one tile-sized `asset` per cell.
     // `rotate` turns pieces by a hashed quarter turn. Pivots are model centres.
+    // `corner` (optional) lets a cell have one diagonally cut corner. The cell
+    // is laid as four tile/2 quarters; the corner quarter uses `asset`, turned
+    // so that its `cuts` corner (NE, SE, SW or NW of the unrotated model; north
+    // is -Z, east is +X) lies at the chosen cell corner. With `open: true` (the
+    // default) the model is a half square whose `cuts` triangle is empty: that
+    // triangle has no floor or collision and the two walls meeting at the
+    // corner are left open, so it is only allowed on an outer room corner.
+    // With `open: false` the model fills its quarter (a material transition)
+    // and walls stay. The other quarters use `quarters`, or the recipe's
+    // small pieces when the recipe is Mixed and subdivides cells 2x2.
+    // floor_dirt_small_corner is a dirt/stone transition, not a cut piece.
     floors: (
         styles: [
             (
@@ -124,6 +206,7 @@
                     small_modulo: Some(12),
                     small_fallback: Some("floor_tile_small"),
                 ),
+                corner: Some((asset: "floor_tile_small_corner", cuts: SW)),
             ),
             (
                 label: "Dirt",
@@ -141,6 +224,7 @@
                         "floor_dirt_small_weeds",
                     ],
                 ),
+                corner: Some((asset: "floor_dirt_small_corner", cuts: NE, open: false)),
             ),
             (
                 label: "Wood",
@@ -152,6 +236,7 @@
                     rotate: false,
                     small: ["floor_wood_small"],
                 ),
+                corner: Some((asset: "floor_tile_small_corner", cuts: SW)),
             ),
             (
                 label: "Dark wood",
@@ -163,6 +248,7 @@
                     rotate: false,
                     small: ["floor_wood_small_dark"],
                 ),
+                corner: Some((asset: "floor_tile_small_corner", cuts: SW)),
             ),
             (
                 label: "Grate",
@@ -172,6 +258,7 @@
                     cells: 2,
                     single: "floor_tile_big_grate",
                 ),
+                corner: Some((asset: "floor_tile_small_corner", cuts: SW, quarters: Some("floor_tile_small"))),
             ),
             (
                 label: "Open grate",
@@ -181,11 +268,13 @@
                     cells: 2,
                     single: "floor_tile_big_grate_open",
                 ),
+                corner: Some((asset: "floor_tile_small_corner", cuts: SW, quarters: Some("floor_tile_small"))),
             ),
             (
                 label: "Spikes",
                 safe_spawn: false,
                 recipe: Single(asset: "floor_tile_big_spikes", rotate: true),
+                corner: Some((asset: "floor_tile_small_corner", cuts: SW, quarters: Some("floor_tile_small"))),
             ),
         ],
     ),
@@ -198,7 +287,9 @@
     // models authored around the centre line such as banners, 0.5 for models
     // authored against the wall face). The model's +Z faces into the room.
     // `light` attaches a point light (linear RGB colour, lumens, range, offset
-    // from the model origin) for torches and candles.
+    // from the model origin) for torches and candles. The flames are not
+    // emissive, so the light sits just in front of or above the flame to make
+    // it glow.
     props: [
         (id: "chest", label: "Chest"),
         (id: "chest_gold", label: "Gold chest"),
@@ -230,7 +321,7 @@
         (id: "coin_stack_medium", label: "Coin stack"),
         (id: "coin_stack_large", label: "Coin pile"),
         (id: "candle", label: "Candle"),
-        (id: "candle_lit", label: "Lit candle", light: Some((color: (1.0, 0.75, 0.4), intensity: 4000.0, range: 6.0, offset: (0.0, 1.0, 0.0)))),
+        (id: "candle_lit", label: "Lit candle", light: Some((color: (1.0, 0.75, 0.4), intensity: 6000.0, range: 6.0, offset: (0.0, 1.25, 0.0)))),
         (id: "candle_triple", label: "Three candles"),
         (id: "candle_thin", label: "Thin candle"),
         (id: "candle_melted", label: "Melted candle"),
@@ -251,11 +342,28 @@
         (id: "banner_shield_red", label: "Shield banner", mount: Some((height: 0.0, inset: 0.0))),
         (id: "banner_triple_red", label: "Triple banner", mount: Some((height: 0.0, inset: 0.0))),
         (id: "sword_shield", label: "Sword and shield", mount: Some((height: 2.4, inset: 0.5))),
-        (id: "torch_mounted", label: "Wall torch", mount: Some((height: 2.6, inset: 0.5)), light: Some((color: (1.0, 0.6, 0.25), intensity: 60000.0, range: 14.0, offset: (0.0, 0.7, 0.4)))),
+        (id: "torch_mounted", label: "Wall torch", mount: Some((height: 2.6, inset: 0.5)), light: Some((color: (1.0, 0.6, 0.25), intensity: 150000.0, range: 10.0, offset: (0.0, 0.45, 0.8)))),
         (id: "shelf_small", label: "Wall shelf", mount: Some((height: 2.0, inset: 0.5))),
         (id: "shelf_small_candles", label: "Wall shelf with candles", mount: Some((height: 2.0, inset: 0.5))),
         (id: "shelf_large", label: "Wide wall shelf", mount: Some((height: 2.0, inset: 0.5))),
         (id: "shelves", label: "Shelves", mount: Some((height: 0.0, inset: 0.25))),
         (id: "keyring_hanging", label: "Hanging keyring", mount: Some((height: 2.2, inset: 0.5))),
     ],
+    // Scene lighting and camera response, tuned against the pack's sample renders.
+    // Every field is optional; a missing one takes the editor's plain look (see
+    // README). `background` is sRGB; the other colours are linear RGB, each
+    // 0..=1. `brightness` is cd/m², `illuminance` lux, and `direction` points from
+    // the scene toward the light. Only the sun casts shadows; `fill` is an optional
+    // second light. `tonemapping` names a Bevy tonemapper and `exposure_ev100` is
+    // the camera exposure (higher is darker). `bloom` makes pixels brighter than
+    // `threshold` glow, which keeps it to torch and candle flames.
+    lighting: (
+        background: (0.181, 0.165, 0.224),
+        ambient: (color: (0.95, 0.95, 1.0), brightness: 1100.0),
+        sun: (color: (1.0, 0.93, 0.82), illuminance: 6000.0, direction: (0.45, 1.6, 0.9), shadows: true),
+        fill: Some((color: (0.9, 0.92, 1.0), illuminance: 1800.0, direction: (1.0, 0.7, 0.3), shadows: false)),
+        tonemapping: KhronosPbrNeutral,
+        exposure_ev100: 10.7,
+        bloom: Some((intensity: 0.2, threshold: 1.8, threshold_softness: 0.3)),
+    ),
 )

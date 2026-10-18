@@ -75,8 +75,10 @@ impl CollisionWorld {
         let mut cache = BTreeMap::<String, Vec<Part>>::new();
         let pack = crate::pack::get();
         for placement in crate::props::placements(level) {
-            if let (Role::Stair, Some(ramp)) = (placement.role, &pack.stairs.ramp) {
-                scene.add_stair_ramp(&placement, ramp)?;
+            if let Role::Stair(style) = placement.role
+                && let Some(ramp) = style.def().ramp
+            {
+                scene.add_stair_ramp(&placement, &ramp, style.def().run)?;
                 continue;
             }
             if !cache.contains_key(&placement.asset) {
@@ -122,22 +124,30 @@ impl CollisionWorld {
         Ok(start + delta * fraction + Vec3::Y * 0.02)
     }
 
-    fn add_stair_ramp(&mut self, placement: &Placement, r: &Ramp) -> Result<(), String> {
-        let grid = &crate::pack::get().grid;
-        let (rise, run) = (grid.floor_step as f32, grid.tile);
+    /// A ramp rising `grid.floor_step` over `run` in the stair model's local space.
+    fn add_stair_ramp(&mut self, placement: &Placement, r: &Ramp, run: f32) -> Result<(), String> {
+        let rise = crate::pack::get().grid.floor_step as f32;
         let matrix = placement_transform(placement);
-        // Continuous tread surface between landings, plus sloping side rails.
+        // Continuous tread surface between landings, plus side rails that follow
+        // the slope, or stand flat-topped at `rail_height` for walled stairs.
         for (left, right, rail) in [
             (-r.tread_half_width, r.tread_half_width, false),
             (-r.half_width, -r.tread_half_width, true),
             (r.tread_half_width, r.half_width, true),
         ] {
-            let lift = if rail { r.rail_lift } else { r.tread_lift };
+            let (high, low) = if rail {
+                (
+                    r.rail_height.unwrap_or(rise + r.rail_lift),
+                    r.rail_height.unwrap_or(r.rail_lift),
+                )
+            } else {
+                (rise + r.tread_lift, r.tread_lift)
+            };
             let points = [
-                Vec3::new(left, rise + lift, 0.),
-                Vec3::new(right, rise + lift, 0.),
-                Vec3::new(left, lift, run),
-                Vec3::new(right, lift, run),
+                Vec3::new(left, high, 0.),
+                Vec3::new(right, high, 0.),
+                Vec3::new(left, low, run),
+                Vec3::new(right, low, run),
                 Vec3::new(left, r.bottom, 0.),
                 Vec3::new(right, r.bottom, 0.),
                 Vec3::new(left, r.bottom, run),
@@ -414,13 +424,56 @@ mod tests {
         assert!(player.grounded && player.feet.y.abs() < 0.02, "{player:?}");
     }
     #[test]
+    fn walk_up_and_down_every_stair_style() {
+        for style in rooms::StairStyle::all() {
+            for rotation in 0..4 {
+                let mut level = level();
+                let stair = Stair {
+                    style,
+                    ..Stair::new(Cell([0, 0, 0]), rotation)
+                };
+                let mut cells: Vec<_> = stair.footprint();
+                cells.extend(stair.sides());
+                cells.push(stair.lower_landing());
+                // No regions: the cells form one room.
+                level.rooms.extend(cells);
+                rooms::add_stair(
+                    &mut level.rooms,
+                    &mut level.stairs,
+                    stair,
+                    &mut level.regions,
+                )
+                .unwrap_or_else(|e| panic!("{}: {e}", style.id()));
+                let scene = CollisionWorld::from_level(&level, &BTreeSet::new()).unwrap();
+                let [dx, dz] = stair.direction();
+                let forward = Vec3::new(dx as f32, 0., dz as f32);
+                let start = stair.lower_landing().center() + Vec3::Y * 0.15;
+                let mut player = Character::at(start);
+                for _ in 0..300 {
+                    player.step(&scene, forward * 4.5, false, 1. / 60.);
+                }
+                assert!(
+                    player.feet.y > 4. && player.feet.dot(forward) > 2.5,
+                    "{} rotation {rotation}: {player:?}",
+                    style.id()
+                );
+                for _ in 0..330 {
+                    player.step(&scene, -forward * 4.5, false, 1. / 60.);
+                }
+                assert!(
+                    player.feet.y < 0.3 && player.feet.dot(forward) < start.dot(forward) + 0.5,
+                    "{} rotation {rotation}: {player:?}",
+                    style.id()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn walk_up_and_down_generated_stairs() {
         for rotation in 0..4 {
             let mut level = level();
-            let stair = Stair {
-                base: Cell([0, 0, 0]),
-                rotation,
-            };
+            let stair = Stair::new(Cell([0, 0, 0]), rotation);
             level.rooms.insert(stair.base);
             rooms::add_stair(
                 &mut level.rooms,
@@ -447,6 +500,60 @@ mod tests {
                 player.feet.y < 0.3 && player.feet.dot(forward) < -2.5,
                 "rotation {rotation}: {player:?}"
             );
+        }
+    }
+
+    /// Where a character dropped at `feet` ends up after a second of standing still.
+    fn settle(scene: &CollisionWorld, feet: Vec3) -> Vec3 {
+        let mut player = Character::at(feet);
+        for _ in 0..60 {
+            player.step(scene, Vec3::ZERO, false, 1. / 60.);
+        }
+        player.feet
+    }
+
+    #[test]
+    fn cut_corner_has_no_ground() {
+        let mut level = level();
+        let cell = Cell([1, 0, 0]);
+        level.rooms = rooms::rectangle(Cell([0, 0, 0]), Cell([1, 0, 1]))
+            .unwrap()
+            .into_iter()
+            .collect();
+        level.floors.insert(
+            cell,
+            crate::floors::Patch {
+                style: 0,
+                corner: Some(rooms::Corner::NE),
+            },
+        );
+        let vertex = rooms::Corner::NE.vertex(cell);
+        let in_cut = vertex + Vec3::new(-0.3, 0.2, 0.3);
+        let kept_quarter = cell.center() + Vec3::new(-1., 0.2, -1.);
+        let scene = CollisionWorld::from_level(&level, &BTreeSet::new()).unwrap();
+        assert!(settle(&scene, in_cut).y < -0.5);
+        assert!(settle(&scene, kept_quarter).y > -0.06);
+        assert!(settle(&scene, cell.center() + Vec3::Y * 0.2).y > -0.06);
+        // A blend corner keeps its whole floor.
+        level.floors.insert(
+            cell,
+            crate::floors::Patch {
+                style: 1,
+                corner: Some(rooms::Corner::NE),
+            },
+        );
+        let scene = CollisionWorld::from_level(&level, &BTreeSet::new()).unwrap();
+        assert!(settle(&scene, in_cut).y > -0.06);
+        // Every style's corner pieces load as collision.
+        for style in 0..crate::floors::styles().len() {
+            level.floors.insert(
+                cell,
+                crate::floors::Patch {
+                    style,
+                    corner: Some(rooms::Corner::NE),
+                },
+            );
+            CollisionWorld::from_level(&level, &BTreeSet::new()).unwrap();
         }
     }
 

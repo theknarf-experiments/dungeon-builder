@@ -24,9 +24,11 @@ pub(super) fn register(plugin: RemotePlugin) -> RemotePlugin {
         .with_method_main("editor.stairs.add", stairs_add)
         .with_method_main("editor.stairs.remove", stairs_remove)
         .with_method_main("editor.stairs.rotate", stairs_rotate)
+        .with_method_main("editor.stairs.style", stairs_style)
         .with_method_main("editor.spawn.set", spawn_set)
         .with_method_main("editor.spawn.clear", spawn_clear)
         .with_method_main("editor.floor.paint", floor_paint)
+        .with_method_main("editor.floor.corner", floor_corner)
         .with_method_main("editor.wall.set", wall_set)
         .with_method_main("editor.prop.place", prop_place)
         .with_method_main("editor.prop.move", prop_move)
@@ -94,8 +96,10 @@ fn stair_json(stair: &Stair) -> Value {
     json!({
         "base": cell_json(stair.base),
         "rotation": stair.rotation,
+        "style": stair.style.id(),
         "opening": cell_json(stair.opening()),
         "required_cells": stair.required_cells().iter().map(|c| cell_json(*c)).collect::<Vec<_>>(),
+        "reserved_cells": stair.reserved_cells().iter().map(|c| cell_json(*c)).collect::<Vec<_>>(),
     })
 }
 
@@ -197,7 +201,7 @@ fn selection_json(selection: FloorSelection) -> Value {
 }
 
 fn level_json(editor: &Editor) -> Value {
-    let edges = rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs);
+    let edges = editor.wall_edges();
     json!({
         "height": editor.height,
         "status": editor.status,
@@ -213,7 +217,13 @@ fn level_json(editor: &Editor) -> Value {
         "floors": editor
             .floors
             .iter()
-            .map(|(cell, patch)| json!({ "cell": cell_json(*cell), "style": floors::styles()[patch.style].label }))
+            .map(|(cell, patch)| {
+                let mut entry = json!({ "cell": cell_json(*cell), "style": floors::styles()[patch.style].label });
+                if let Some(corner) = patch.corner {
+                    entry["corner"] = json!(corner.name());
+                }
+                entry
+            })
             .collect::<Vec<_>>(),
         "walls": edges
             .iter()
@@ -535,6 +545,23 @@ fn lookup_name<T>(name: &str, entries: &[T], names: impl Fn(&T) -> [String; 3]) 
         })
 }
 
+fn stair_style_value(v: &Value) -> Result<StairStyle, BrpError> {
+    if let Some(i) = v.as_u64() {
+        return StairStyle::get(i as usize)
+            .ok_or_else(|| invalid("stair style index out of range"));
+    }
+    let name = v
+        .as_str()
+        .ok_or_else(|| invalid("style must be a name or index"))?;
+    let styles: Vec<StairStyle> = StairStyle::all().collect();
+    lookup_name(name, &styles, |s| {
+        let def = s.def();
+        [def.id.clone(), def.label.clone(), def.asset.clone()]
+    })
+    .map(|i| styles[i])
+    .ok_or_else(|| invalid(format!("Unknown stair style {name}; see editor.catalog")))
+}
+
 fn floor_style_value(v: &Value) -> Result<usize, BrpError> {
     if let Some(i) = v.as_u64() {
         return ((i as usize) < floors::styles().len())
@@ -549,6 +576,19 @@ fn floor_style_value(v: &Value) -> Result<usize, BrpError> {
         .iter()
         .position(|s| normalize(&s.label) == wanted)
         .ok_or_else(|| invalid(format!("Unknown floor style {name}; see editor.catalog")))
+}
+
+/// A corner name (`ne`, `se`, `sw`, `nw`, `none`) or index 0-3 (NE, SE, SW, NW).
+fn corner_value(v: &Value) -> Result<Option<Corner>, BrpError> {
+    if let Some(i) = v.as_u64() {
+        return Corner::ALL
+            .get(i as usize)
+            .map(|c| Some(*c))
+            .ok_or_else(|| invalid("corner index must be 0 (NE), 1 (SE), 2 (SW) or 3 (NW)"));
+    }
+    v.as_str()
+        .and_then(Corner::parse)
+        .ok_or_else(|| invalid("corner must be ne, se, sw, nw or none (north is -Z, east is +X)"))
 }
 
 fn prop_kind_value(v: &Value) -> Result<usize, BrpError> {
@@ -638,7 +678,19 @@ fn catalog(_: In<Option<Value>>) -> BrpResult {
         })).collect::<Vec<_>>(),
         "floor_styles": floors::styles().iter().enumerate().map(|(i, s)| json!({
             "index": i, "label": s.label, "safe_spawn": s.safe_spawn,
+            "corner": s.corner.as_ref().map(|c| json!({
+                "asset": c.asset, "cuts": c.cuts.name(), "open": c.open,
+            })),
         })).collect::<Vec<_>>(),
+        "corners": { "ne": "+X/-Z", "se": "+X/+Z", "sw": "-X/+Z", "nw": "-X/-Z" },
+        "stair_styles": StairStyle::all().enumerate().map(|(i, s)| {
+            let def = s.def();
+            json!({
+                "index": i, "name": def.id, "label": def.label, "asset": def.asset,
+                "length": def.length, "width": def.width, "clear_sides": def.clear_sides,
+                "ramp": def.ramp.is_some(),
+            })
+        }).collect::<Vec<_>>(),
     }))
 }
 
@@ -716,18 +768,22 @@ fn stairs_add(
     let p = params(params_in);
     let cell = required_cell(&p, "cell", height_param(&p, &editor)?)?;
     let rotation = rotation_param(&p, "rotation")?.unwrap_or(0);
+    let style = match p.get("style").filter(|v| !v.is_null()) {
+        Some(v) => stair_style_value(v)?,
+        None => StairStyle::DEFAULT,
+    };
     let selection = FloorSelection {
         start: cell,
         end: cell,
     };
     if editor.selected_stair(selection).is_some() {
         return Err(rejected(
-            "Stairs already exist here; use stairs.rotate or stairs.remove",
+            "Stairs already exist here; use stairs.rotate, stairs.style or stairs.remove",
         ));
     }
     let stair = Stair {
-        base: cell,
-        rotation,
+        style,
+        ..Stair::new(cell, rotation)
     };
     let plan = editor
         .plan_stair_change(selection, Some(stair))
@@ -805,6 +861,37 @@ fn stairs_rotate(
     done(&editor, json!({ "stair": stair_json(&stair) }))
 }
 
+/// Change the style of the stairs on `cell`, keeping their base and rotation.
+fn stairs_style(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let cell = required_cell(&p, "cell", height_param(&p, &editor)?)?;
+    let style = stair_style_value(required(&p, "style")?)?;
+    let selection = FloorSelection {
+        start: cell,
+        end: cell,
+    };
+    let current = editor
+        .selected_stair(selection)
+        .ok_or_else(|| rejected("No stairs at that cell"))?;
+    let plan = editor
+        .plan_stair_style(selection, style)
+        .map_err(rejected)?;
+    editor.remember();
+    editor.restore(plan);
+    editor.status = format!("Stairs: {}", style.label());
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    done(
+        &editor,
+        json!({ "stair": stair_json(&Stair { style, ..current }) }),
+    )
+}
+
 fn spawn_set(
     In(params_in): In<Option<Value>>,
     mut editor: ResMut<Editor>,
@@ -876,6 +963,69 @@ fn floor_paint(
     )
 }
 
+/// Set (`corner`), clear (`corner: "none"`) or cycle (no `corner`; `direction:
+/// left` cycles backwards) the diagonally cut corner of one room cell.
+fn floor_corner(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let cell = required_cell(&p, "cell", height_param(&p, &editor)?)?;
+    let backwards = direction_param(&p)? == Some(3);
+    let changed = match p.get("corner").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let corner = corner_value(v)?;
+            let changed = editor.set_corner(cell, corner).map_err(rejected)?;
+            if !changed {
+                return Err(rejected(if corner.is_some() {
+                    "Corner already set"
+                } else {
+                    "Cell has no cut corner"
+                }));
+            }
+            changed
+        }
+        None => {
+            if editor
+                .stairs
+                .iter()
+                .any(|s| s.reserved_cells().contains(&cell))
+            {
+                return Err(rejected("Keep stairs and landings uncut"));
+            }
+            if !editor.rooms.contains(&cell) {
+                return Err(rejected("Select a room cell"));
+            }
+            editor.cycle_corner(cell, backwards)
+        }
+    };
+    if !changed {
+        return Err(rejected(editor.status.clone()));
+    }
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    let patch = editor.floors.get(&cell).copied();
+    let corner = patch.and_then(|p| p.corner);
+    let open = patch
+        .and_then(|p| floors::corner_def(p.style))
+        .is_some_and(|d| d.open && corner.is_some());
+    let options: Vec<_> = floors::corner_options(&editor.snapshot(), cell)
+        .into_iter()
+        .map(Corner::name)
+        .collect();
+    done(
+        &editor,
+        json!({
+            "cell": cell_json(cell),
+            "corner": corner.map(Corner::name),
+            "open": open,
+            "options": options,
+        }),
+    )
+}
+
 fn wall_set(
     In(params_in): In<Option<Value>>,
     mut editor: ResMut<Editor>,
@@ -884,7 +1034,7 @@ fn wall_set(
     let p = params(params_in);
     let edge = edge_param(&p, height_param(&p, &editor)?)?;
     let style = wall_style_value(required(&p, "style")?)?;
-    if !rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs).contains(&edge) {
+    if !editor.wall_edges().contains(&edge) {
         return Err(rejected(
             "No wall at that edge; editor.state lists every wall edge",
         ));
@@ -1129,7 +1279,7 @@ fn select(
         tool.selected_floor = Some(selection);
     } else if let Some(wall) = p.get("wall").filter(|v| !v.is_null()) {
         let edge = edge_param(wall, height)?;
-        if !rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs).contains(&edge) {
+        if !editor.wall_edges().contains(&edge) {
             return Err(rejected("No wall at that edge"));
         }
         let current = editor.walls.get(&edge).copied().unwrap_or(WallStyle::PLAIN);
@@ -1195,9 +1345,16 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
     let mut cells = rooms.clone();
     let mut stairs = BTreeSet::new();
     for item in list("stairs")? {
+        let style = match item.get("style").filter(|v| !v.is_null()) {
+            Some(v) => stair_style_value(v)?,
+            None => StairStyle::DEFAULT,
+        };
         let stair = Stair {
-            base: required_cell(&item, "base", 0)?,
-            rotation: rotation_param(&item, "rotation")?.unwrap_or(0),
+            style,
+            ..Stair::new(
+                required_cell(&item, "base", 0)?,
+                rotation_param(&item, "rotation")?.unwrap_or(0),
+            )
         };
         rooms::add_stair(&mut cells, &mut stairs, stair, &mut regions)
             .map_err(|e| invalid(format!("stair at {:?}: {e}", stair.base.0)))?;
@@ -1212,8 +1369,17 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
     for item in list("floors")? {
         let style = floor_style_value(required(&item, "style")?)?;
         let cell = required_cell(&item, "cell", 0)?;
-        if style != 0 {
-            floor_overrides.insert(cell, floors::Patch { style });
+        let corner = match item.get("corner").filter(|v| !v.is_null()) {
+            Some(v) => corner_value(v)?,
+            None => None,
+        };
+        if let Some(corner) = corner {
+            floors::corner_allowed_in(&rooms, &stairs, cell, corner, style).map_err(|e| {
+                invalid(format!("floor corner at {:?} is not allowed: {e}", cell.0))
+            })?;
+        }
+        if style != 0 || corner.is_some() {
+            floor_overrides.insert(cell, floors::Patch { style, corner });
         }
     }
     floors::prune(&mut floor_overrides, &rooms, &stairs);
@@ -1224,7 +1390,13 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
             walls.insert(edge_param(&item, 0)?, style);
         }
     }
-    rooms::prune_connections(&rooms, &mut walls, &mut stairs, &regions);
+    rooms::prune_connections(
+        &rooms,
+        &mut walls,
+        &mut stairs,
+        &regions,
+        &floors::open_edges(&floor_overrides),
+    );
     let mut level = Snapshot {
         spawn: None,
         rooms,
@@ -1249,10 +1421,7 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
         let safe = level.rooms.contains(&spawn)
             && floors::safe_spawn(&level.floors, spawn)
             && !props::blocks_spawn(&level.props, spawn)
-            && !level
-                .stairs
-                .iter()
-                .any(|s| s.base == spawn || s.opening() == spawn);
+            && !level.stairs.iter().any(|s| s.blocks(spawn));
         if !safe {
             return Err(invalid("spawn is not on a safe room cell"));
         }
@@ -1600,6 +1769,16 @@ mod tests {
             crate::walls::style("Grate")
         );
         assert_eq!(floor_style_value(&json!("dark wood")).unwrap(), 3);
+        let wide = crate::rooms::stair_style("Wide");
+        assert_eq!(stair_style_value(&json!("stairs_wide")).unwrap(), wide);
+        assert_eq!(stair_style_value(&json!("wide stairs")).unwrap(), wide);
+        assert_eq!(stair_style_value(&json!(2)).unwrap(), wide);
+        assert_eq!(
+            stair_style_value(&json!("stairs")).unwrap(),
+            crate::rooms::stair_style("Stone")
+        );
+        assert!(stair_style_value(&json!("escalator")).is_err());
+        assert!(stair_style_value(&json!(99)).is_err());
         assert_eq!(prop_kind_value(&json!("Stacked crates")).unwrap(), 4);
         assert_eq!(rotation_param(&json!({ "r": 270 }), "r").unwrap(), Some(3));
         assert!(rotation_param(&json!({ "r": 4 }), "r").is_err());
@@ -1663,9 +1842,77 @@ mod tests {
             end: Cell([0, 0, 3]),
         };
         assert!(e.apply_floor_action(spawn, FloorAction::Spawn));
+        // A long stair and a wide stair in the second room.
+        e.apply_floor_action(
+            FloorSelection {
+                start: Cell([0, 0, 6]),
+                end: Cell([4, 0, 9]),
+            },
+            FloorAction::Create,
+        );
+        let long = FloorSelection {
+            start: Cell([0, 0, 7]),
+            end: Cell([0, 0, 7]),
+        };
+        e.apply_floor_action(long, FloorAction::Stairs);
+        assert!(e.set_stair_style(long, crate::rooms::stair_style("Long")));
+        let wide = FloorSelection {
+            start: Cell([3, 0, 7]),
+            end: Cell([3, 0, 7]),
+        };
+        e.apply_floor_action(wide, FloorAction::Stairs);
+        assert!(e.set_stair_style(wide, crate::rooms::stair_style("Wide")));
+        assert_eq!(e.stairs.len(), 3);
+        // A cut corner and a dirt edge.
+        assert_eq!(e.set_corner(Cell([6, 0, 0]), Some(Corner::NE)), Ok(true));
+        assert_eq!(e.set_corner(Cell([3, 0, 3]), Some(Corner::NW)), Ok(true));
         let exported = level_json(&e);
+        let corners: Vec<_> = exported["floors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.get("corner"))
+            .collect();
+        assert_eq!(corners, [&json!("nw"), &json!("ne")]);
+        let styles: Vec<_> = exported["stairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["style"].as_str().unwrap())
+            .collect();
+        assert_eq!(styles, ["Long", "Narrow", "Wide"]);
         let imported = parse_level(&exported).unwrap();
         assert_eq!(imported, e.snapshot());
+        // Levels saved before stair styles import as the default style.
+        let mut old = exported.clone();
+        for stair in old["stairs"].as_array_mut().unwrap() {
+            stair.as_object_mut().unwrap().remove("style");
+        }
+        let imported = parse_level(&old);
+        let mut expected = e.snapshot();
+        expected.stairs = expected
+            .stairs
+            .iter()
+            .map(|s| Stair::new(s.base, s.rotation))
+            .collect();
+        assert_eq!(imported.unwrap().stairs, expected.stairs);
+        // Corners the level cannot have are rejected with the editor's reason.
+        let mut inner = exported.clone();
+        inner["floors"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "cell": [2, 0, 2], "style": "Stone", "corner": "se" }));
+        let error = parse_level(&inner).unwrap_err();
+        assert_eq!(
+            error.message,
+            "floor corner at [2, 0, 2] is not allowed: Cut corners need an outer room corner"
+        );
+        let mut bad = exported.clone();
+        bad["floors"][0]["corner"] = json!("up");
+        assert!(parse_level(&bad).is_err());
+        let mut unknown = exported.clone();
+        unknown["stairs"][0]["style"] = json!("Escalator");
+        assert!(parse_level(&unknown).is_err());
         assert!(parse_level(&json!({ "rooms": [[0, 0, 0]], "spawn": [1, 0, 0] })).is_err());
         assert!(
             parse_level(&json!({ "rooms": [[0, 0, 0]], "stairs": [{ "base": [0, 0, 0] }] }))
@@ -1741,7 +1988,45 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(added["stair"]["rotation"], 2);
+        assert_eq!(added["stair"]["style"], "Narrow");
         assert!(world.resource::<Editor>().rooms.contains(&Cell([0, 4, 0])));
+        let restyle = world.register_system(stairs_style);
+        let restyled = world
+            .run_system_with(restyle, Some(json!({ "cell": [0, 0], "style": "Stone" })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(restyled["stair"]["style"], "Stone");
+        assert_eq!(restyled["stair"]["rotation"], 2);
+        let same = world
+            .run_system_with(restyle, Some(json!({ "cell": [0, 0], "style": 1 })))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(same.message, "Stairs already use that style");
+        let none = world
+            .run_system_with(restyle, Some(json!({ "cell": [2, 2], "style": "Stone" })))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(none.message, "No stairs at that cell");
+        // Undo the style change.
+        let undo_once = world.register_system(undo);
+        world.run_system_with(undo_once, None).unwrap().unwrap();
+        let e = world.resource::<Editor>();
+        assert_eq!(
+            e.stairs.iter().next().unwrap().style,
+            crate::rooms::StairStyle::DEFAULT
+        );
+        // A style that does not fit is rejected with the editor's reason.
+        let wide = world
+            .run_system_with(
+                stairs,
+                Some(json!({ "cell": [2, 2], "rotation": 0, "style": "Wide" })),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            wide.message,
+            "Wide stairs need room floor on both sides in the same room"
+        );
         let wall = world.register_system(wall_set);
         let door = world
             .run_system_with(
@@ -1769,6 +2054,108 @@ mod tests {
         world.run_system_with(undo, None).unwrap().unwrap();
         assert!(world.resource::<Editor>().rooms.is_empty());
         assert!(world.run_system_with(undo, None).unwrap().is_err());
+    }
+
+    #[test]
+    fn sample_levels_still_import() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../levels");
+        let mut count = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "json") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let value: Value = serde_json::from_str(&text).unwrap();
+                let source = value
+                    .get("level")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(&value);
+                parse_level(source).unwrap_or_else(|e| panic!("{}: {}", path.display(), e.message));
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn floor_corner_method_sets_cycles_clears_and_rejects() {
+        let mut app = App::new();
+        app.insert_resource(editor())
+            .init_resource::<RoomTool>()
+            .init_resource::<Dirty>();
+        let world = app.world_mut();
+        let create = world.register_system(room_create);
+        world
+            .run_system_with(create, Some(json!({ "start": [0, 0], "end": [2, 2] })))
+            .unwrap()
+            .unwrap();
+        world.resource_mut::<Dirty>().0 = false;
+        let corner = world.register_system(floor_corner);
+        let set = world
+            .run_system_with(corner, Some(json!({ "cell": [2, 0], "corner": "ne" })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(set["corner"], "ne");
+        assert_eq!(set["open"], true);
+        assert_eq!(set["options"], json!(["ne"]));
+        assert_eq!(set["status"], "Corner: NE (cut)");
+        assert!(world.resource::<Dirty>().0);
+        let again = world
+            .run_system_with(
+                corner,
+                Some(json!({ "cell": [2, 0], "corner": "NorthEast" })),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(again.message, "Corner already set");
+        let inner = world
+            .run_system_with(corner, Some(json!({ "cell": [1, 1], "corner": 0 })))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(inner.message, "Cut corners need an outer room corner");
+        let cycle_inner = world
+            .run_system_with(corner, Some(json!({ "cell": [1, 1] })))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(cycle_inner.message, "Cut corners need an outer room corner");
+        let outside = world
+            .run_system_with(corner, Some(json!({ "cell": [9, 9], "corner": "ne" })))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(outside.message, "Select a room cell");
+        let bad = world
+            .run_system_with(corner, Some(json!({ "cell": [2, 0], "corner": "up" })))
+            .unwrap()
+            .unwrap_err();
+        assert!(bad.message.starts_with("corner must be"), "{}", bad.message);
+        // Cycling backwards from none on the NW cell picks its only corner.
+        let cycled = world
+            .run_system_with(corner, Some(json!({ "cell": [0, 0], "direction": "left" })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["corner"], "nw");
+        let state = level_json(world.resource::<Editor>());
+        assert_eq!(state["walls"].as_array().unwrap().len(), 12 - 4);
+        let cleared = world
+            .run_system_with(corner, Some(json!({ "cell": [2, 0], "corner": "none" })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared["corner"], Value::Null);
+        assert_eq!(cleared["open"], false);
+        let none = world
+            .run_system_with(
+                corner,
+                Some(json!({ "cell": [2, 0], "corner": null, "height": 0 })),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(none["corner"], "ne");
+        let undo = world.register_system(undo);
+        for _ in 0..4 {
+            world.run_system_with(undo, None).unwrap().unwrap();
+        }
+        let e = world.resource::<Editor>();
+        assert!(e.floors.is_empty());
+        assert_eq!(e.wall_edges().len(), 12);
     }
 
     #[test]

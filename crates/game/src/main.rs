@@ -8,6 +8,7 @@ mod floor_picker;
 mod floors;
 #[cfg(test)]
 mod golden;
+mod lighting;
 mod pack;
 mod physics;
 mod playtest;
@@ -15,8 +16,9 @@ mod prop_picker;
 mod props;
 mod remote;
 mod rooms;
+mod stair_picker;
 mod walls;
-use rooms::{Cell, Edge, Stair, tile};
+use rooms::{Cell, Corner, Edge, Stair, StairStyle, tile};
 use walls::{WallOverrides, WallStyle};
 
 const INSPECTOR_TOP: f32 = 0.0;
@@ -89,15 +91,10 @@ fn main() {
         }));
     }
     app.add_plugins((
+        lighting::LightingPlugin,
         playtest::PlaytestPlugin,
         remote::RemoteControlPlugin(options),
     ))
-    .insert_resource(ClearColor(Color::srgb(0.035, 0.045, 0.065)))
-    .insert_resource(GlobalAmbientLight {
-        color: Color::WHITE,
-        brightness: 400.,
-        ..default()
-    })
     .insert_resource(Editor {
         height: 0,
         spawn: None,
@@ -121,6 +118,7 @@ fn main() {
             setup_wall_highlight,
             setup_floor_highlight,
             floor_picker::setup.after(setup),
+            stair_picker::setup.after(setup),
             prop_picker::setup,
         ),
     )
@@ -138,6 +136,7 @@ fn main() {
             update_inspector,
             update_floor_inspector,
             floor_picker::update,
+            stair_picker::update,
             prop_picker::update,
             prop_picker::model_layers,
             props::preview,
@@ -163,7 +162,7 @@ pub(crate) enum Role {
     Floor,
     Junction,
     WallSection { edge: Edge, style: WallStyle },
-    Stair,
+    Stair(StairStyle),
     Prop(usize),
 }
 
@@ -176,6 +175,13 @@ struct Snapshot {
     stairs: BTreeSet<Stair>,
     floors: floors::Overrides,
     props: Vec<props::Prop>,
+}
+
+impl Snapshot {
+    /// Effective wall edges: room boundaries minus stair openings and cut corners.
+    fn wall_edges(&self) -> BTreeSet<Edge> {
+        floors::walls(&self.rooms, &self.regions, &self.stairs, &self.floors)
+    }
 }
 
 #[derive(Resource)]
@@ -215,18 +221,20 @@ impl Editor {
         self.props = level.props;
     }
 
+    /// Effective wall edges: room boundaries minus stair openings and cut corners.
+    fn wall_edges(&self) -> BTreeSet<Edge> {
+        floors::walls(&self.rooms, &self.regions, &self.stairs, &self.floors)
+    }
+
     fn valid_spawn(&self, cell: Cell) -> bool {
         self.rooms.contains(&cell)
             && floors::safe_spawn(&self.floors, cell)
             && !props::blocks_spawn(&self.props, cell)
-            && !self
-                .stairs
-                .iter()
-                .any(|s| s.base == cell || s.opening() == cell)
+            && !self.stairs.iter().any(|s| s.blocks(cell))
     }
 
     fn convert_wall(&mut self, edge: Edge, style: WallStyle) -> bool {
-        if !rooms::wall_edges(&self.rooms, &self.regions, &self.stairs).contains(&edge)
+        if !self.wall_edges().contains(&edge)
             || self.walls.get(&edge).copied().unwrap_or(WallStyle::PLAIN) == style
         {
             return false;
@@ -257,6 +265,9 @@ impl Editor {
             self.remember();
             self.spawn = next;
             return true;
+        }
+        if action == FloorAction::Corner {
+            return selection.start == selection.end && self.cycle_corner(selection.start, false);
         }
         if !matches!(action, FloorAction::Create | FloorAction::Remove) {
             let Ok(plan) = self.plan_stair_action(selection, action) else {
@@ -298,6 +309,7 @@ impl Editor {
                     &mut self.walls,
                     &mut self.stairs,
                     &self.regions,
+                    &floors::open_edges(&self.floors),
                 );
                 true
             }
@@ -311,8 +323,36 @@ impl Editor {
         }
         self.stairs
             .iter()
-            .find(|s| s.base == selection.start || s.opening() == selection.start)
+            .find(|s| s.opening() == selection.start || s.footprint().contains(&selection.start))
             .copied()
+    }
+
+    /// Plan giving the stair on the selected tile `style`, keeping its base and rotation.
+    fn plan_stair_style(
+        &self,
+        selection: FloorSelection,
+        style: StairStyle,
+    ) -> Result<Snapshot, String> {
+        let current = self.selected_stair(selection).ok_or("Select stairs")?;
+        if current.style == style {
+            return Err("Stairs already use that style".into());
+        }
+        self.plan_stair_change(selection, Some(Stair { style, ..current }))
+    }
+
+    fn set_stair_style(&mut self, selection: FloorSelection, style: StairStyle) -> bool {
+        match self.plan_stair_style(selection, style) {
+            Ok(plan) => {
+                self.remember();
+                self.restore(plan);
+                self.status = format!("Stairs: {}", style.label());
+                true
+            }
+            Err(message) => {
+                self.status = message;
+                false
+            }
+        }
     }
 
     fn plan_stair_action(
@@ -325,10 +365,7 @@ impl Editor {
         }
         let current = self.selected_stair(selection);
         let next = match (action, current) {
-            (FloorAction::Stairs, None) => Some(Stair {
-                base: selection.start,
-                rotation: 0,
-            }),
+            (FloorAction::Stairs, None) => Some(Stair::new(selection.start, 0)),
             (FloorAction::Floor, Some(_)) => None,
             (FloorAction::RotateLeft | FloorAction::RotateRight, Some(stair)) => Some(Stair {
                 rotation: (stair.rotation
@@ -362,20 +399,18 @@ impl Editor {
         if let Some(stair) = next {
             rooms::add_stair(&mut plan.rooms, &mut plan.stairs, stair, &mut plan.regions)?;
         }
+        // Floors first, so corners the new landings invalidate no longer open walls.
+        floors::prune(&mut plan.floors, &plan.rooms, &plan.stairs);
         rooms::prune_connections(
             &plan.rooms,
             &mut plan.walls,
             &mut plan.stairs,
             &plan.regions,
+            &floors::open_edges(&plan.floors),
         );
-        floors::prune(&mut plan.floors, &plan.rooms, &plan.stairs);
         props::prune(&mut plan);
         if plan.spawn.is_some_and(|cell| {
-            !plan.rooms.contains(&cell)
-                || plan
-                    .stairs
-                    .iter()
-                    .any(|s| s.base == cell || s.opening() == cell)
+            !plan.rooms.contains(&cell) || plan.stairs.iter().any(|s| s.blocks(cell))
         }) {
             plan.spawn = None;
         }
@@ -401,6 +436,82 @@ impl Editor {
         }
         self.status = format!("Floor: {}", floors::styles()[style].label);
         true
+    }
+
+    /// Gives `cell` the diagonal `corner` (or none). Returns Ok(false) when the
+    /// cell already has it, and the reason when the corner is not allowed.
+    fn set_corner(&mut self, cell: Cell, corner: Option<Corner>) -> Result<bool, String> {
+        let current = self.floors.get(&cell).copied();
+        let style = current.map_or(0, |p| p.style);
+        if let Some(corner) = corner {
+            floors::corner_allowed(&self.snapshot(), cell, corner, style)?;
+        } else if !self.rooms.contains(&cell) {
+            return Err("Select a room cell".into());
+        }
+        if current.and_then(|p| p.corner) == corner {
+            return Ok(false);
+        }
+        self.remember();
+        if style == 0 && corner.is_none() {
+            self.floors.remove(&cell);
+        } else {
+            self.floors.insert(cell, floors::Patch { style, corner });
+        }
+        // Overrides and wall props on edges the cut opened go with their wall.
+        rooms::prune_connections(
+            &self.rooms,
+            &mut self.walls,
+            &mut self.stairs,
+            &self.regions,
+            &floors::open_edges(&self.floors),
+        );
+        self.prune_props();
+        self.status = match corner {
+            None => "Corner removed".into(),
+            Some(corner) => format!(
+                "Corner: {} ({})",
+                corner.name().to_uppercase(),
+                if floors::corner_def(style).is_some_and(|d| d.open) {
+                    "cut"
+                } else {
+                    "edge"
+                }
+            ),
+        };
+        Ok(true)
+    }
+
+    /// Moves `cell` to its next allowed corner (none, NE, SE, SW, NW in turn,
+    /// or backwards), skipping corners it cannot have.
+    fn cycle_corner(&mut self, cell: Cell, backwards: bool) -> bool {
+        let level = self.snapshot();
+        let current = floors::corner_of(&self.floors, cell);
+        let mut order: Vec<Option<Corner>> = vec![None];
+        order.extend(floors::corner_options(&level, cell).into_iter().map(Some));
+        if order.len() == 1 && current.is_none() {
+            // Every corner is refused; report why.
+            let style = self.floors.get(&cell).map_or(0, |p| p.style);
+            self.status = Corner::ALL
+                .into_iter()
+                .find_map(|c| floors::corner_allowed(&level, cell, c, style).err())
+                .unwrap_or("No corner can be cut here")
+                .into();
+            return false;
+        }
+        if backwards {
+            order.reverse();
+        }
+        let next = order
+            .iter()
+            .position(|c| *c == current)
+            .map_or(order[0], |i| order[(i + 1) % order.len()]);
+        match self.set_corner(cell, next) {
+            Ok(changed) => changed,
+            Err(message) => {
+                self.status = message;
+                false
+            }
+        }
     }
 
     fn prune_props(&mut self) {
@@ -523,9 +634,11 @@ enum FloorAction {
     RotateRight,
     Spawn,
     ClearSpawn,
+    /// Cycle the selected cell's diagonally cut corner.
+    Corner,
 }
 impl FloorAction {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Create,
         Self::Remove,
         Self::Stairs,
@@ -534,6 +647,7 @@ impl FloorAction {
         Self::RotateRight,
         Self::Spawn,
         Self::ClearSpawn,
+        Self::Corner,
     ];
 }
 
@@ -549,11 +663,9 @@ fn pick_stair_tile(origin: Vec3, direction: Vec3, editor: &Editor) -> Option<(Ce
             } else {
                 return None;
             };
-            let pack = pack::get();
-            let h = pack.stairs.pick_half_height;
-            let center = stair.base.center() + Vec3::Y * h;
-            let half = Vec3::new(pack.half_tile() + 0.03, h, pack.half_tile() + 0.03);
-            walls::ray_box(origin, direction, center - half, center + half)
+            let (min, max) = stair.world_bounds();
+            let margin = Vec3::new(0.03, 0., 0.03);
+            walls::ray_box(origin, direction, min - margin, max + margin)
                 .map(|distance| (tile, distance))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -595,6 +707,12 @@ fn visible_floor_actions(editor: &Editor, selection: FloorSelection) -> Vec<Floo
                     && editor.spawn != Some(selection.start)
             }
             FloorAction::ClearSpawn => total == 1 && editor.spawn == Some(selection.start),
+            FloorAction::Corner => {
+                total == 1
+                    && occupied == 1
+                    && stair.is_none()
+                    && !floors::corner_options(&editor.snapshot(), selection.start).is_empty()
+            }
             FloorAction::Floor | FloorAction::RotateLeft | FloorAction::RotateRight => {
                 stair.is_some()
             }
@@ -610,6 +728,22 @@ fn floor_panel_height(editor: &Editor, selection: FloorSelection) -> f32 {
         } else {
             0.
         }
+        + if editor.selected_stair(selection).is_some() {
+            stair_picker::height()
+        } else {
+            0.
+        }
+}
+
+/// The next style after the selected stair's, `step` (1 or -1) at a time, that
+/// the stair can change to, or `None` when no other style fits.
+fn cycle_stair_style(editor: &Editor, selection: FloorSelection, step: i32) -> Option<StairStyle> {
+    let stair = editor.selected_stair(selection)?;
+    let count = StairStyle::count() as i32;
+    (1..count)
+        .map(|i| (stair.style.0 as i32 + step * i).rem_euclid(count))
+        .filter_map(|i| StairStyle::get(i as usize))
+        .find(|style| editor.plan_stair_style(selection, *style).is_ok())
 }
 
 /// A camera placed anywhere, looking along `yaw` (about Y) and `pitch` (about X).
@@ -678,6 +812,9 @@ struct FloorSummary;
 struct FloorActionLabel(FloorAction);
 #[derive(Component)]
 struct FloorHighlight;
+/// The text span showing the selected cell's corner in the floor inspector.
+#[derive(Component)]
+struct CornerState;
 #[derive(Component)]
 struct EditorHelp;
 
@@ -693,20 +830,15 @@ fn label(text: &str, size: f32) -> (Text, TextFont, TextColor) {
 }
 
 fn setup(mut commands: Commands) {
-    commands.spawn((
-        EditorCamera,
-        bevy::ui::IsDefaultUiCamera,
-        Camera3d::default(),
-        Transform::from_xyz(24., 30., 24.).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 8000.,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(10., 20., 8.).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
+    let camera = commands
+        .spawn((
+            EditorCamera,
+            bevy::ui::IsDefaultUiCamera,
+            Camera3d::default(),
+            Transform::from_xyz(24., 30., 24.).looking_at(Vec3::ZERO, Vec3::Y),
+        ))
+        .id();
+    lighting::configure_camera(&mut commands.entity(camera), &pack::get().lighting);
     commands.spawn((EditorHelp,label("Hold Tab for props  /  Drag to select floor  /  Click wall to select  /  Right-click deselect\n1-9 switch floor\nH show all floors  /  Esc deselect / cancel  /  Delete restore plain wall\nWASD pan  /  Q E orbit  /  wheel zoom  /  Home reset\nCtrl/Cmd+Z undo", 16.), Node { position_type: PositionType::Absolute, left: px(18.), bottom: px(20.), ..default() }));
     commands.spawn((
         InspectorPart,
@@ -822,6 +954,7 @@ fn setup(mut commands: Commands) {
                     FloorAction::RotateRight => {
                         &[("Rotate stairs right [", false), ("R", true), ("]", false)]
                     }
+                    FloorAction::Corner => &[("Cut corner [", false), ("X", true), ("]: ", false)],
                 };
                 for &(text, underline) in spans {
                     let mut span = parent.spawn((
@@ -835,6 +968,17 @@ fn setup(mut commands: Commands) {
                     if underline {
                         span.insert(bevy::text::Underline);
                     }
+                }
+                if action == FloorAction::Corner {
+                    parent.spawn((
+                        TextSpan::new("none"),
+                        FloorActionLabel(action),
+                        CornerState,
+                        TextFont {
+                            font_size: bevy::text::FontSize::Px(16.),
+                            ..default()
+                        },
+                    ));
                 }
             });
     }
@@ -1021,6 +1165,7 @@ fn rebuild(
         return;
     }
     dirty.0 = false;
+    let cut = floors::open_edges(&editor.floors);
     let Editor {
         rooms,
         walls,
@@ -1028,7 +1173,7 @@ fn rebuild(
         regions,
         ..
     } = &mut *editor;
-    rooms::prune_connections(rooms, walls, stairs, regions);
+    rooms::prune_connections(rooms, walls, stairs, regions, &cut);
     for entity in &placed {
         commands.entity(entity).despawn();
     }
@@ -1152,6 +1297,41 @@ fn edit(
             }
         }
     }
+    if !ctrl
+        && keys.just_pressed(KeyCode::KeyX)
+        && room_tool.placing_prop.is_none()
+        && room_tool.selected_prop.is_none()
+        && let Some(selection) = room_tool.selected_floor
+        && selection.start == selection.end
+        && editor.rooms.contains(&selection.start)
+        && editor.selected_stair(selection).is_none()
+    {
+        let back = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        if editor.cycle_corner(selection.start, back) {
+            room_tool.cancel_props();
+            rebuild = true;
+        }
+    }
+    if !ctrl
+        && keys.just_pressed(KeyCode::KeyT)
+        && room_tool.placing_prop.is_none()
+        && room_tool.selected_prop.is_none()
+        && let Some(selection) = room_tool.selected_floor
+    {
+        let back = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        match cycle_stair_style(&editor, selection, if back { -1 } else { 1 }) {
+            Some(style) => {
+                if editor.set_stair_style(selection, style) {
+                    room_tool.cancel_props();
+                    rebuild = true;
+                }
+            }
+            None if editor.selected_stair(selection).is_some() => {
+                editor.status = "No other stair type fits here".into();
+            }
+            None => {}
+        }
+    }
     if keys.just_pressed(KeyCode::Backspace) || keys.just_pressed(KeyCode::Delete) {
         if let Some(i) = room_tool.selected_prop {
             rebuild |= editor.remove_prop(i);
@@ -1165,7 +1345,7 @@ fn edit(
             }
         }
     }
-    let edges = rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs);
+    let edges = editor.wall_edges();
     if room_tool
         .selected_wall
         .is_some_and(|edge| !edges.contains(&edge))
@@ -1200,9 +1380,16 @@ fn edit(
             if mouse.just_pressed(MouseButton::Left)
                 && cursor.y >= INSPECTOR_TOP + FLOOR_ACTION_TOP - 8.
             {
-                let top = floor_picker::top(&editor, room_tool.selected_floor.unwrap());
+                let selection = room_tool.selected_floor.unwrap();
+                let top = floor_picker::top(&editor, selection);
                 if cursor.y >= top {
-                    rebuild |= floor_picker::click(&mut editor, &mut room_tool, cursor);
+                    // The floor and stair type lists share a spot; stair cells
+                    // are never eligible for floor types.
+                    if editor.selected_stair(selection).is_some() {
+                        rebuild |= stair_picker::click(&mut editor, &mut room_tool, cursor);
+                    } else {
+                        rebuild |= floor_picker::click(&mut editor, &mut room_tool, cursor);
+                    }
                 } else {
                     let row = ((cursor.y - INSPECTOR_TOP - FLOOR_ACTION_TOP + 8.) / 36.) as usize;
                     if let Some(&action) = actions.get(row) {
@@ -1438,6 +1625,7 @@ fn update_floor_inspector(
     mut parts: Query<(&mut Node, Has<FloorPanelBackground>), FloorPanelFilter>,
     mut summary: Single<&mut Text, With<FloorSummary>>,
     mut actions: Query<(&FloorActionLabel, &mut TextColor, Option<&mut Node>)>,
+    mut corner_state: Query<&mut TextSpan, With<CornerState>>,
 ) {
     let selection = tool.selected_floor;
     let visible = selection
@@ -1469,6 +1657,20 @@ fn update_floor_inspector(
         },
         None => "Selection too large\nMaximum 4096 cells".into(),
     };
+    let corner = selection
+        .filter(|s| s.start == s.end)
+        .and_then(|s| editor.floors.get(&s.start))
+        .and_then(|p| Some((p.corner?, floors::corner_def(p.style)?.open)));
+    for mut span in &mut corner_state {
+        span.0 = match corner {
+            Some((corner, open)) => format!(
+                "{} ({})",
+                corner.name().to_uppercase(),
+                if open { "cut" } else { "edge" }
+            ),
+            None => "none".into(),
+        };
+    }
     for (label, mut color, node) in &mut actions {
         let row = visible.iter().position(|a| *a == label.0);
         if let Some(mut node) = node {
@@ -1488,6 +1690,7 @@ fn update_floor_inspector(
                     | FloorAction::Remove
                     | FloorAction::Spawn
                     | FloorAction::ClearSpawn
+                    | FloorAction::Corner
             ) || editor.plan_stair_action(s, label.0).is_ok()
         });
         color.0 = if enabled {
@@ -1548,10 +1751,11 @@ fn draw_grid(
     for i in -25..=25 {
         let offset = i as f32 * snap;
         let extent = 25. * snap;
+        // Gizmos pass through the scene's tonemapper, which darkens dim colours.
         let color = if i == 0 {
-            Color::srgb(0.32, 0.48, 0.59)
+            Color::srgb(0.40, 0.56, 0.68)
         } else {
-            Color::srgb(0.14, 0.21, 0.28)
+            Color::srgb(0.20, 0.27, 0.36)
         };
         gizmos.line(
             Vec3::new(center.x + offset, y, center.z - extent),
@@ -1575,10 +1779,13 @@ fn draw_grid(
         .selected_floor
         .and_then(|selection| editor.selected_stair(selection))
     {
-        let required = stair.required_cells();
+        let footprint = stair.footprint();
+        let low = footprint[footprint.len() - 1];
         gizmos.arrow(
-            (required[0].center() + required[1].center()) / 2. + Vec3::Y * overlay_lift(ARROW_LIFT),
-            (required[2].center() + required[3].center()) / 2. + Vec3::Y * overlay_lift(ARROW_LIFT),
+            (low.center() + stair.lower_landing().center()) / 2.
+                + Vec3::Y * overlay_lift(ARROW_LIFT),
+            (stair.opening().center() + stair.upper_landing().center()) / 2.
+                + Vec3::Y * overlay_lift(ARROW_LIFT),
             Color::srgb(1., 0.75, 0.25),
         );
     }
@@ -1601,6 +1808,12 @@ fn draw_grid(
             );
             for i in 0..4 {
                 gizmos.line(center + corners[i], center + corners[(i + 1) % 4], color);
+            }
+            // A cut corner shows its diagonal.
+            if let Some(corner) = floors::corner_of(&editor.floors, Cell([x, y, z])) {
+                let (sx, sz) = corner.sign();
+                let vertex = center + Vec3::new(sx * h, 0., sz * h);
+                gizmos.line(vertex - Vec3::X * sx * h, vertex - Vec3::Z * sz * h, color);
             }
         }
     }
@@ -1786,10 +1999,7 @@ mod tests {
         rooms::add_stair(
             &mut editor.rooms,
             &mut editor.stairs,
-            Stair {
-                base: other,
-                rotation: 2,
-            },
+            Stair::new(other, 2),
             &mut editor.regions,
         )
         .unwrap();
@@ -1861,6 +2071,301 @@ mod tests {
     }
 
     #[test]
+    fn cut_corners_open_two_walls_and_undo_restores_overrides_and_props() {
+        let mut editor = empty_editor();
+        editor.apply_floor_action(
+            FloorSelection {
+                start: Cell([0, 0, 0]),
+                end: Cell([2, 0, 1]),
+            },
+            FloorAction::Create,
+        );
+        let cell = Cell([2, 0, 0]);
+        let [north, east] = Corner::NE.edges(cell);
+        assert!(editor.convert_wall(east, crate::walls::style("Door")));
+        let banner = props::mounted(props::kind("banner_red"), north, cell, 0.).unwrap();
+        assert!(editor.place_prop(banner, None));
+        let before = editor.snapshot();
+        let walls = editor.wall_edges();
+        let undo = editor.undo.len();
+        assert_eq!(editor.set_corner(cell, Some(Corner::NE)), Ok(true));
+        assert_eq!(editor.undo.len(), undo + 1);
+        let opened: BTreeSet<_> = walls.difference(&editor.wall_edges()).copied().collect();
+        assert_eq!(opened, BTreeSet::from([north, east]));
+        assert!(editor.wall_edges().is_subset(&walls));
+        assert!(editor.walls.is_empty());
+        assert!(editor.props.is_empty());
+        assert_eq!(editor.status, "Corner: NE (cut)");
+        // Opened edges cannot be given a wall style.
+        assert!(!editor.convert_wall(east, crate::walls::style("Door")));
+        let snapshot = editor.undo.pop().unwrap();
+        editor.restore(snapshot);
+        assert_eq!(editor.snapshot(), before);
+        assert_eq!(editor.wall_edges(), walls);
+    }
+
+    #[test]
+    fn blend_corners_keep_every_wall() {
+        let mut editor = empty_editor();
+        let cell = Cell([0, 0, 0]);
+        editor.apply_floor_action(tile_at(cell), FloorAction::Create);
+        let walls = editor.wall_edges();
+        assert!(editor.paint_floor(tile_at(cell), 1));
+        assert_eq!(editor.set_corner(cell, Some(Corner::SE)), Ok(true));
+        assert_eq!(editor.status, "Corner: SE (edge)");
+        assert_eq!(editor.wall_edges(), walls);
+    }
+
+    #[test]
+    fn corner_action_cycles_allowed_corners_and_is_one_undo_step() {
+        let mut editor = empty_editor();
+        editor.apply_floor_action(
+            FloorSelection {
+                start: Cell([0, 0, 0]),
+                end: Cell([2, 0, 2]),
+            },
+            FloorAction::Create,
+        );
+        let cell = Cell([0, 0, 0]);
+        let selection = tile_at(cell);
+        assert!(visible_floor_actions(&editor, selection).contains(&FloorAction::Corner));
+        let undo = editor.undo.len();
+        assert!(editor.apply_floor_action(selection, FloorAction::Corner));
+        assert_eq!(floors::corner_of(&editor.floors, cell), Some(Corner::NW));
+        assert_eq!(editor.undo.len(), undo + 1);
+        assert!(editor.apply_floor_action(selection, FloorAction::Corner));
+        assert_eq!(floors::corner_of(&editor.floors, cell), None);
+        assert_eq!(editor.undo.len(), undo + 2);
+        assert!(editor.floors.is_empty());
+        // Backwards from none reaches the same single option.
+        assert!(editor.cycle_corner(cell, true));
+        assert_eq!(floors::corner_of(&editor.floors, cell), Some(Corner::NW));
+        let snapshot = editor.undo.pop().unwrap();
+        editor.restore(snapshot);
+        assert!(editor.floors.is_empty());
+        // The interior has no open corner, but a blend corner fits anywhere.
+        let middle = tile_at(Cell([1, 0, 1]));
+        assert!(!visible_floor_actions(&editor, middle).contains(&FloorAction::Corner));
+        assert!(!editor.apply_floor_action(middle, FloorAction::Corner));
+        assert_eq!(editor.status, "Cut corners need an outer room corner");
+        assert!(editor.paint_floor(middle, 1));
+        assert!(visible_floor_actions(&editor, middle).contains(&FloorAction::Corner));
+        let order: Vec<_> = (0..5)
+            .map(|_| {
+                assert!(editor.apply_floor_action(middle, FloorAction::Corner));
+                floors::corner_of(&editor.floors, middle.start)
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                Some(Corner::NE),
+                Some(Corner::SE),
+                Some(Corner::SW),
+                Some(Corner::NW),
+                None
+            ]
+        );
+        // Rectangles never cycle a corner.
+        let both = FloorSelection {
+            start: Cell([0, 0, 0]),
+            end: Cell([1, 0, 0]),
+        };
+        assert!(!visible_floor_actions(&editor, both).contains(&FloorAction::Corner));
+        assert!(!editor.apply_floor_action(both, FloorAction::Corner));
+    }
+
+    #[test]
+    fn floor_inspector_shows_the_selected_corner() {
+        let mut editor = empty_editor();
+        let cell = Cell([0, 0, 0]);
+        editor.apply_floor_action(tile_at(cell), FloorAction::Create);
+        let mut app = App::new();
+        app.insert_resource(editor);
+        app.insert_resource(RoomTool {
+            selected_floor: Some(tile_at(cell)),
+            ..default()
+        });
+        app.add_systems(Update, update_floor_inspector);
+        app.world_mut()
+            .spawn((FloorInspectorPart, FloorPanelBackground, Node::default()));
+        app.world_mut().spawn((FloorSummary, Text::new("")));
+        let row = app
+            .world_mut()
+            .spawn((
+                FloorInspectorPart,
+                FloorActionLabel(FloorAction::Corner),
+                Node::default(),
+                TextColor::default(),
+            ))
+            .id();
+        let state = app.world_mut().spawn((TextSpan::new(""), CornerState)).id();
+        app.update();
+        assert_eq!(app.world().get::<Node>(row).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<TextSpan>(state).unwrap().0, "none");
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<Editor>()
+                .set_corner(cell, Some(Corner::NE)),
+            Ok(true)
+        );
+        app.update();
+        assert_eq!(app.world().get::<TextSpan>(state).unwrap().0, "NE (cut)");
+    }
+
+    fn tile_at(cell: Cell) -> FloorSelection {
+        FloorSelection {
+            start: cell,
+            end: cell,
+        }
+    }
+
+    #[test]
+    fn stair_style_changes_keep_rotation_undo_and_select_from_every_cell() {
+        let mut editor = empty_editor();
+        editor.apply_floor_action(
+            FloorSelection {
+                start: Cell([-1, 0, 0]),
+                end: Cell([1, 0, 3]),
+            },
+            FloorAction::Create,
+        );
+        let base = tile_at(Cell([0, 0, 1]));
+        assert!(editor.apply_floor_action(base, FloorAction::Stairs));
+        assert_eq!(
+            editor
+                .plan_stair_style(base, StairStyle::DEFAULT)
+                .unwrap_err(),
+            "Stairs already use that style"
+        );
+        assert_eq!(
+            editor
+                .plan_stair_style(tile_at(Cell([1, 0, 3])), StairStyle::DEFAULT)
+                .unwrap_err(),
+            "Select stairs"
+        );
+        let before = editor.snapshot();
+        let long = rooms::stair_style("Long");
+        assert!(editor.set_stair_style(base, long));
+        assert_eq!(editor.status, "Stairs: Long stairs");
+        let stair = editor.selected_stair(base).unwrap();
+        assert_eq!(stair.style, long);
+        // The second cell selects the stair too; the opening still does.
+        assert_eq!(editor.selected_stair(tile_at(Cell([0, 0, 2]))), Some(stair));
+        assert_eq!(editor.selected_stair(tile_at(stair.opening())), Some(stair));
+        assert_eq!(editor.selected_stair(tile_at(Cell([0, 0, 3]))), None);
+        assert!(!editor.valid_spawn(Cell([0, 0, 2])));
+        // Rotating keeps the style; rotating from the second cell works too.
+        assert!(editor.apply_floor_action(tile_at(Cell([0, 0, 2])), FloorAction::RotateRight));
+        let rotated = editor.selected_stair(base).unwrap();
+        assert_eq!((rotated.rotation, rotated.style), (1, long));
+        let snapshot = editor.undo.pop().unwrap();
+        editor.restore(snapshot);
+        let snapshot = editor.undo.pop().unwrap();
+        editor.restore(snapshot);
+        assert_eq!(editor.snapshot(), before);
+        // In a room three cells wide every style fits, so cycling takes the
+        // neighbouring style in either direction.
+        assert_eq!(
+            cycle_stair_style(&editor, base, 1),
+            Some(rooms::stair_style("Stone"))
+        );
+        assert_eq!(
+            cycle_stair_style(&editor, base, -1),
+            StairStyle::get(StairStyle::count() - 1)
+        );
+        // Beside the first stair a wide stair does not fit, so cycling passes over it.
+        let edge = tile_at(Cell([1, 0, 1]));
+        assert!(editor.apply_floor_action(edge, FloorAction::Stairs));
+        let stone = rooms::stair_style("Stone");
+        assert!(editor.set_stair_style(edge, stone));
+        assert!(
+            editor
+                .plan_stair_style(edge, rooms::stair_style("Wide"))
+                .is_err()
+        );
+        assert_ne!(
+            cycle_stair_style(&editor, edge, 1),
+            Some(rooms::stair_style("Wide"))
+        );
+        assert!(!editor.set_stair_style(edge, rooms::stair_style("Wide")));
+        assert!(
+            editor.status.starts_with("Wide stairs need") || editor.status.contains("overlaps")
+        );
+    }
+
+    #[test]
+    fn stair_type_list_shows_only_for_selected_stairs() {
+        let mut editor = empty_editor();
+        let cell = Cell([0, 0, 0]);
+        let selection = tile_at(cell);
+        editor.apply_floor_action(selection, FloorAction::Create);
+        let mut app = App::new();
+        app.insert_resource(editor);
+        app.insert_resource(RoomTool {
+            selected_floor: Some(selection),
+            ..default()
+        });
+        app.add_systems(Update, stair_picker::update);
+        let header = app
+            .world_mut()
+            .spawn((
+                stair_picker::Picker(stair_picker::HEADER),
+                Text::new(""),
+                TextColor::default(),
+                Node::default(),
+            ))
+            .id();
+        let rows: Vec<_> = (0..StairStyle::count())
+            .map(|i| {
+                app.world_mut()
+                    .spawn((
+                        stair_picker::Picker(i),
+                        Text::new(""),
+                        TextColor::default(),
+                        Node::default(),
+                    ))
+                    .id()
+            })
+            .collect();
+        app.update();
+        assert_eq!(
+            app.world().get::<Node>(header).unwrap().display,
+            Display::None
+        );
+        app.world_mut()
+            .resource_mut::<Editor>()
+            .apply_floor_action(selection, FloorAction::Stairs);
+        app.update();
+        assert_eq!(
+            app.world().get::<Node>(header).unwrap().display,
+            Display::Flex
+        );
+        assert_eq!(app.world().get::<Text>(header).unwrap().0, "STAIR TYPE");
+        assert_eq!(
+            app.world().get::<Text>(rows[0]).unwrap().0,
+            "> Narrow stairs"
+        );
+        assert_eq!(
+            app.world().get::<Text>(rows[1]).unwrap().0,
+            "  Stone stairs"
+        );
+        // A lone cell has no room behind or beside it, so Long and Wide are greyed.
+        let wide = rooms::stair_style("Wide").0 as usize;
+        let grey = Color::srgb(0.35, 0.4, 0.46);
+        assert_eq!(app.world().get::<TextColor>(rows[wide]).unwrap().0, grey);
+        assert_ne!(app.world().get::<TextColor>(rows[1]).unwrap().0, grey);
+        let editor = app.world().resource::<Editor>();
+        assert!(floor_panel_height(editor, selection) >= FLOOR_ACTION_TOP + stair_picker::height());
+        app.world_mut().resource_mut::<RoomTool>().selected_floor = None;
+        app.update();
+        assert_eq!(
+            app.world().get::<Node>(rows[0]).unwrap().display,
+            Display::None
+        );
+    }
+
+    #[test]
     fn stairs_can_be_picked_from_either_connected_floor() {
         let mut editor = empty_editor();
         let base = Cell([0, 0, 0]);
@@ -1922,7 +2427,7 @@ mod tests {
         rooms::add_stair(
             &mut editor.rooms,
             &mut editor.stairs,
-            Stair { base, rotation: 0 },
+            Stair::new(base, 0),
             &mut editor.regions,
         )
         .unwrap();
@@ -2086,7 +2591,7 @@ mod tests {
         rooms::add_stair(
             &mut editor.rooms,
             &mut editor.stairs,
-            Stair { base, rotation: 0 },
+            Stair::new(base, 0),
             &mut editor.regions,
         )
         .unwrap();

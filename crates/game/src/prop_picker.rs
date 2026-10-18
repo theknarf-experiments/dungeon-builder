@@ -161,6 +161,7 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
             commands.spawn((
                 ThumbnailCamera(kind),
                 Camera3d::default(),
+                crate::lighting::thumbnail_components(&crate::pack::get().lighting),
                 Camera {
                     order: -1,
                     is_active: false,
@@ -182,7 +183,8 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
             ));
             commands.spawn((
                 PointLight {
-                    intensity: 1_500_000.,
+                    intensity: 1_500_000.
+                        * crate::lighting::thumbnail_light_scale(&crate::pack::get().lighting),
                     shadow_maps_enabled: false,
                     ..default()
                 },

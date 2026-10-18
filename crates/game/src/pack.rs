@@ -23,6 +23,9 @@ pub struct PackManifest {
     /// so entries are only ever appended.
     #[serde(default)]
     pub props: Vec<PropDef>,
+    /// Scene lighting and camera response; every field has a default.
+    #[serde(default)]
+    pub lighting: Lighting,
 }
 
 /// One prop. `id` is its stable protocol name. Without `mount` the prop stands
@@ -177,26 +180,99 @@ pub struct JunctionDef {
     pub base_mask: u8,
 }
 
-/// The one-cell stair model, which rises one `grid.floor_step` over one tile.
+/// Stair models. Every stair rises one `grid.floor_step`; `styles` lists the
+/// models a stair can use, in editor order. The older one-stair form (`asset`,
+/// `ascent_offset`, `pick_half_height` and `ramp` directly in this section) is
+/// still accepted and becomes a single style with the id "Stairs".
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stairs {
-    /// Stair model. Unrotated, its high end is local Z=0 and its low end Z=tile.
-    pub asset: String,
-    /// Floor model laid under the stair's base cell.
+    /// Floor model laid under each cell a stair covers.
     pub under_floor: String,
-    /// Distance from the base cell centre to the model origin, toward the ascent.
-    pub ascent_offset: f32,
-    /// Half height of the box used to pick a stair with the mouse.
+    /// Stair styles in editor order. The index is the protocol style, so
+    /// entries are only ever appended. Style 0 is the default.
+    #[serde(default)]
+    pub styles: Vec<StairStyleEntry>,
+    /// Legacy one-stair form: the stair model, used only when `styles` is empty.
+    #[serde(default, deserialize_with = "plain_some")]
+    pub asset: Option<String>,
+    /// Legacy one-stair form: see [`StairStyleEntry::ascent_offset`].
+    #[serde(default, deserialize_with = "plain_some")]
+    pub ascent_offset: Option<f32>,
+    /// Legacy one-stair form: see [`StairStyleEntry::pick_half_height`].
+    #[serde(default, deserialize_with = "plain_some")]
+    pub pick_half_height: Option<f32>,
+    /// Legacy one-stair form: see [`StairStyleEntry::ramp`].
+    #[serde(default)]
+    pub ramp: Option<Ramp>,
+}
+
+/// Reads a field written as a plain value (as the legacy one-stair form wrote
+/// it) into `Some`; an absent field stays `None` through `serde(default)`.
+fn plain_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// One stair style as written in the manifest. Unrotated, the model's high end
+/// is at local Z=0 and its low end at Z=`run`; it is centred on local X.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StairStyleEntry {
+    /// Stable protocol name.
+    pub id: String,
+    pub label: String,
+    /// Stair model.
+    pub asset: String,
+    /// Cells the stair covers along its ascent (default 1).
+    #[serde(default)]
+    pub length: Option<u32>,
+    /// Model width across the ascent, in world units (default `grid.tile`).
+    #[serde(default)]
+    pub width: Option<f32>,
+    /// Model length along local Z, in world units (default `length * grid.tile`).
+    #[serde(default)]
+    pub run: Option<f32>,
+    /// Distance from the base cell centre to the model origin, toward the
+    /// ascent (default half a tile: the high end on the base cell's high edge).
+    #[serde(default)]
+    pub ascent_offset: Option<f32>,
+    /// Half height of the box used to pick the stair with the mouse.
     pub pick_half_height: f32,
+    /// The model overhangs its cells across the ascent, so the cells beside it
+    /// must be floor of the same room and stay clear of props and walls.
+    #[serde(default)]
+    pub clear_sides: bool,
     /// Simplified collision ramp; without it the stair collides with its mesh.
     #[serde(default)]
     pub ramp: Option<Ramp>,
 }
 
+/// A validated stair style, with every default filled in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StairStyleDef {
+    pub id: String,
+    pub label: String,
+    pub asset: String,
+    /// Cells covered along the ascent, starting at the base cell.
+    pub length: u32,
+    /// Model width across the ascent.
+    pub width: f32,
+    /// Model length along local Z.
+    pub run: f32,
+    /// Distance from the base cell centre to the model origin, toward the ascent.
+    pub ascent_offset: f32,
+    pub pick_half_height: f32,
+    pub clear_sides: bool,
+    pub ramp: Option<Ramp>,
+}
+
 /// Collision ramp in the stair model's local space. It rises `grid.floor_step`
-/// from Z=tile to Z=0.
-#[derive(Debug, Deserialize)]
+/// from Z=run to Z=0.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ramp {
     /// Half width of the whole ramp, rails included.
@@ -207,6 +283,10 @@ pub struct Ramp {
     pub tread_lift: f32,
     /// Height of the rail tops above the slope line.
     pub rail_lift: f32,
+    /// When set, the rails are flat-topped side walls of this local height
+    /// instead of following the slope (for walled stairs).
+    #[serde(default)]
+    pub rail_height: Option<f32>,
     /// Local y of the ramp's underside.
     pub bottom: f32,
 }
@@ -239,6 +319,56 @@ pub struct FloorStyleDef {
     /// Players may spawn on this floor.
     pub safe_spawn: bool,
     pub recipe: FloorRecipe,
+    /// The quarter-cell piece that cuts (or edges) a cell's corner diagonally.
+    /// Without it the style cannot have corners.
+    #[serde(default)]
+    pub corner: Option<FloorCorner>,
+}
+
+impl FloorStyleDef {
+    /// Every model the style can place, with the field naming it relative to
+    /// the style (`recipe.small`, `corner.asset`, ...).
+    pub fn assets(&self) -> Vec<(String, &str)> {
+        let recipe = self
+            .recipe
+            .assets()
+            .into_iter()
+            .map(|(field, asset)| (format!("recipe.{field}"), asset));
+        let corner = self.corner.iter().flat_map(|c| {
+            std::iter::once(("corner.asset".to_string(), c.asset.as_str())).chain(
+                c.quarters
+                    .iter()
+                    .map(|q| ("corner.quarters".to_string(), q.as_str())),
+            )
+        });
+        recipe.chain(corner).collect()
+    }
+}
+
+/// A diagonal corner for a floor style. A cornered cell is laid as four
+/// quarter-cell (`tile / 2` square) pieces; the corner quarter uses `asset`,
+/// turned so that its `cuts` corner lies at the cell's chosen corner.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloorCorner {
+    /// Quarter-cell model for the corner quarter.
+    pub asset: String,
+    /// The corner of the unrotated model that is cut away (`open`) or that
+    /// shows the other material (not `open`).
+    pub cuts: crate::rooms::Corner,
+    /// True: the cut triangle has no floor, and the two wall edges meeting at
+    /// the corner stay open. False: the piece fills its quarter (a material
+    /// transition) and walls and collision are unchanged.
+    #[serde(default = "yes")]
+    pub open: bool,
+    /// Quarter-cell model for the other three quarters. Required unless the
+    /// recipe is `Mixed` with `subdivide: 2`, whose small pieces are used.
+    #[serde(default)]
+    pub quarters: Option<String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// How a run of cells of one style is tiled with models.
@@ -298,6 +428,127 @@ impl FloorRecipe {
     }
 }
 
+/// Scene lighting and camera response. Every field has a default, so a pack can
+/// leave the section out or spell out only what it changes.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Lighting {
+    /// Clear colour behind the level, sRGB, each 0..=1.
+    pub background: [f32; 3],
+    /// Light that reaches every surface equally, filling in shadows.
+    pub ambient: AmbientDef,
+    /// The main directional light; casts shadows when `shadows` is set.
+    pub sun: SunDef,
+    /// An optional second directional light that never casts shadows.
+    pub fill: Option<SunDef>,
+    /// How HDR scene colour is mapped to the screen.
+    pub tonemapping: Tonemap,
+    /// Camera exposure as EV100; higher is darker (Blender's default is 9.7).
+    pub exposure_ev100: f32,
+    /// Optional glow around very bright pixels such as torch flames.
+    pub bloom: Option<GlowDef>,
+}
+
+/// The editor's plain look, used for whatever a pack leaves out: a dark blue
+/// backdrop, white ambient light and a single white shadow-casting sun, Bevy's
+/// default tonemapping and Blender's default exposure, and no bloom. Pack-specific
+/// tuning belongs in the manifest's `lighting` section.
+impl Default for Lighting {
+    fn default() -> Self {
+        Lighting {
+            background: [0.035, 0.045, 0.065],
+            ambient: AmbientDef::default(),
+            sun: SunDef::default(),
+            fill: None,
+            tonemapping: Tonemap::TonyMcMapface,
+            exposure_ev100: 9.7,
+            bloom: None,
+        }
+    }
+}
+
+/// Ambient light.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AmbientDef {
+    /// Linear RGB colour, each 0..=1.
+    pub color: [f32; 3],
+    /// Brightness in cd/m².
+    pub brightness: f32,
+}
+
+impl Default for AmbientDef {
+    fn default() -> Self {
+        AmbientDef {
+            color: [1.0, 1.0, 1.0],
+            brightness: 400.,
+        }
+    }
+}
+
+/// A directional light.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SunDef {
+    /// Linear RGB colour, each 0..=1.
+    pub color: [f32; 3],
+    /// Illuminance in lux.
+    pub illuminance: f32,
+    /// Direction from the scene toward the light (need not be normalised).
+    pub direction: [f32; 3],
+    /// Whether the light casts shadows. Ignored for `fill`.
+    pub shadows: bool,
+}
+
+impl Default for SunDef {
+    fn default() -> Self {
+        SunDef {
+            color: [1.0, 1.0, 1.0],
+            illuminance: 8000.,
+            direction: [10., 20., 8.],
+            shadows: true,
+        }
+    }
+}
+
+/// Bloom around bright pixels. Missing fields take a mild glow that only bright
+/// light sources such as flames reach.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GlowDef {
+    /// Strength of the glow.
+    pub intensity: f32,
+    /// Pixels darker than this (in HDR scene units after exposure) do not glow.
+    pub threshold: f32,
+    /// How gradually the threshold cuts in, 0..=1.
+    pub threshold_softness: f32,
+}
+
+impl Default for GlowDef {
+    fn default() -> Self {
+        GlowDef {
+            intensity: 0.2,
+            threshold: 1.8,
+            threshold_softness: 0.3,
+        }
+    }
+}
+
+/// Bevy's tonemapping operators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum Tonemap {
+    None,
+    Linear,
+    Reinhard,
+    ReinhardLuminance,
+    AcesFitted,
+    AgX,
+    SomewhatBoringDisplayTransform,
+    TonyMcMapface,
+    BlenderFilmic,
+    KhronosPbrNeutral,
+}
+
 #[derive(Debug)]
 pub struct Pack {
     manifest: PackManifest,
@@ -306,6 +557,8 @@ pub struct Pack {
     /// Per-prop model bounds, read on first use. A missing or broken model
     /// disables only its own prop.
     prop_bounds: OnceLock<Vec<Result<Bounds, String>>>,
+    /// Stair styles resolved from `stairs`, in editor order.
+    stair_styles: Vec<StairStyleDef>,
 }
 
 impl Deref for Pack {
@@ -348,10 +601,13 @@ impl Pack {
         validate_wall_styles(&manifest.walls.styles)?;
         validate_floor_styles(&manifest.floors.styles)?;
         validate_props(&manifest.props)?;
+        validate_lighting(&manifest.lighting)?;
+        let stair_styles = resolve_stair_styles(&manifest.stairs, &manifest.grid, &manifest.walls)?;
         Ok(Pack {
             manifest,
             root,
             prop_bounds: OnceLock::new(),
+            stair_styles,
         })
     }
 
@@ -390,16 +646,25 @@ impl Pack {
             .filter(|(_, s)| !s.open)
             .map(|(i, s)| (format!("walls.styles[{i}].asset"), &s.asset));
         let floors = pack.floors.styles.iter().enumerate().flat_map(|(i, s)| {
-            s.recipe
-                .assets()
+            s.assets()
                 .into_iter()
-                .map(move |(field, asset)| (format!("floors.styles[{i}].recipe.{field}"), asset))
+                .map(move |(field, asset)| (format!("floors.styles[{i}].{field}"), asset))
         });
-        for (field, asset) in [
-            ("stairs.asset".to_string(), pack.stairs.asset.as_str()),
-            ("stairs.under_floor".to_string(), &pack.stairs.under_floor),
-        ]
+        let legacy = pack.stairs.styles.is_empty();
+        let stairs = pack.stair_styles.iter().enumerate().map(|(i, s)| {
+            let field = if legacy {
+                "stairs.asset".to_string()
+            } else {
+                format!("stairs.styles[{i}].asset")
+            };
+            (field, s.asset.as_str())
+        });
+        for (field, asset) in [(
+            "stairs.under_floor".to_string(),
+            pack.stairs.under_floor.as_str(),
+        )]
         .into_iter()
+        .chain(stairs)
         .chain(junctions.map(|(f, a)| (f, a.as_str())))
         .chain(styles.map(|(f, a)| (f, a.as_str())))
         .chain(floors)
@@ -424,6 +689,11 @@ impl Pack {
     pub fn model_file(&self, asset: &str) -> PathBuf {
         self.models_dir()
             .join(format!("{asset}.{}", self.models.extension))
+    }
+
+    /// Stair styles in editor order; style 0 is the default.
+    pub fn stair_styles(&self) -> &[StairStyleDef] {
+        &self.stair_styles
     }
 
     /// Half the width of one floor cell.
@@ -540,6 +810,60 @@ fn validate_props(props: &[PropDef]) -> Result<(), String> {
 }
 
 /// Checks that wall styles are present, uniquely named and indexable by `u16`.
+fn validate_lighting(lighting: &Lighting) -> Result<(), String> {
+    fn color(field: &str, c: [f32; 3]) -> Result<(), String> {
+        if c.iter().all(|v| (0. ..=1.).contains(v)) {
+            Ok(())
+        } else {
+            Err(format!("{field} components must be in 0..=1, got {c:?}"))
+        }
+    }
+    fn non_negative(field: &str, v: f32) -> Result<(), String> {
+        if v.is_finite() && v >= 0. {
+            Ok(())
+        } else {
+            Err(format!("{field} must be finite and at least 0, got {v}"))
+        }
+    }
+    fn direction(field: &str, d: [f32; 3]) -> Result<(), String> {
+        let length = d.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if length.is_finite() && length > 1e-4 {
+            Ok(())
+        } else {
+            Err(format!(
+                "{field} must be a finite non-zero vector, got {d:?}"
+            ))
+        }
+    }
+    fn light(name: &str, def: &SunDef) -> Result<(), String> {
+        color(&format!("lighting.{name}.color"), def.color)?;
+        non_negative(&format!("lighting.{name}.illuminance"), def.illuminance)?;
+        direction(&format!("lighting.{name}.direction"), def.direction)
+    }
+    color("lighting.background", lighting.background)?;
+    color("lighting.ambient.color", lighting.ambient.color)?;
+    non_negative("lighting.ambient.brightness", lighting.ambient.brightness)?;
+    light("sun", &lighting.sun)?;
+    if let Some(fill) = &lighting.fill {
+        light("fill", fill)?;
+    }
+    if !lighting.exposure_ev100.is_finite() {
+        return Err(format!(
+            "lighting.exposure_ev100 must be finite, got {}",
+            lighting.exposure_ev100
+        ));
+    }
+    if let Some(bloom) = &lighting.bloom {
+        non_negative("lighting.bloom.intensity", bloom.intensity)?;
+        non_negative("lighting.bloom.threshold", bloom.threshold)?;
+        non_negative(
+            "lighting.bloom.threshold_softness",
+            bloom.threshold_softness,
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_wall_styles(styles: &[WallStyleDef]) -> Result<(), String> {
     if styles.is_empty() {
         return Err("walls.styles must not be empty; the first entry is the plain wall".into());
@@ -581,9 +905,9 @@ fn validate_floor_styles(styles: &[FloorStyleDef]) -> Result<(), String> {
     )?;
     for (i, style) in styles.iter().enumerate() {
         let field = format!("floors.styles[{i}]");
-        for (name, asset) in style.recipe.assets() {
+        for (name, asset) in style.assets() {
             if asset.is_empty() {
-                return Err(format!("{field}.recipe.{name} must not be empty"));
+                return Err(format!("{field}.{name} must not be empty"));
             }
         }
         match &style.recipe {
@@ -637,8 +961,179 @@ fn validate_floor_styles(styles: &[FloorStyleDef]) -> Result<(), String> {
             }
             FloorRecipe::Single { .. } => {}
         }
+        if let Some(corner) = &style.corner {
+            let quarter_pieces = matches!(style.recipe, FloorRecipe::Mixed { subdivide: 2, .. });
+            if corner.quarters.is_none() && !quarter_pieces {
+                return Err(format!(
+                    "{field}.corner.quarters is required unless the recipe is Mixed with subdivide: 2"
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+/// Resolves the manifest's stair section into validated styles, filling in
+/// defaults. Errors name the offending field.
+fn resolve_stair_styles(
+    stairs: &Stairs,
+    grid: &Grid,
+    walls: &Walls,
+) -> Result<Vec<StairStyleDef>, String> {
+    let tile = grid.tile;
+    if stairs.under_floor.is_empty() {
+        return Err("stairs.under_floor must not be empty".into());
+    }
+    let legacy = stairs.asset.is_some()
+        || stairs.ascent_offset.is_some()
+        || stairs.pick_half_height.is_some()
+        || stairs.ramp.is_some();
+    let styles: Vec<(String, StairStyleDef)> = match (legacy, stairs.styles.is_empty()) {
+        (true, false) => {
+            return Err(
+                "stairs: give either asset (one stair) or styles, not both; move ascent_offset, \
+                 pick_half_height and ramp into each style"
+                    .into(),
+            );
+        }
+        (false, true) => return Err("stairs.styles must not be empty".into()),
+        (true, true) => {
+            let asset = stairs
+                .asset
+                .clone()
+                .ok_or("stairs.asset is required for the one-stair form")?;
+            let ascent_offset = stairs
+                .ascent_offset
+                .ok_or("stairs.ascent_offset is required with stairs.asset")?;
+            let pick_half_height = stairs
+                .pick_half_height
+                .ok_or("stairs.pick_half_height is required with stairs.asset")?;
+            vec![(
+                "stairs".into(),
+                StairStyleDef {
+                    id: "Stairs".into(),
+                    label: "Stairs".into(),
+                    asset,
+                    length: 1,
+                    width: tile,
+                    run: tile,
+                    ascent_offset,
+                    pick_half_height,
+                    clear_sides: false,
+                    ramp: stairs.ramp,
+                },
+            )]
+        }
+        (false, false) => stairs
+            .styles
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let length = s.length.unwrap_or(1);
+                (
+                    format!("stairs.styles[{i}]"),
+                    StairStyleDef {
+                        id: s.id.clone(),
+                        label: s.label.clone(),
+                        asset: s.asset.clone(),
+                        length,
+                        width: s.width.unwrap_or(tile),
+                        run: s.run.unwrap_or(length as f32 * tile),
+                        ascent_offset: s.ascent_offset.unwrap_or(tile / 2.),
+                        pick_half_height: s.pick_half_height,
+                        clear_sides: s.clear_sides,
+                        ramp: s.ramp,
+                    },
+                )
+            })
+            .collect(),
+    };
+    if styles.len() > u16::MAX as usize {
+        return Err(format!(
+            "stairs.styles has {} entries, more than {}",
+            styles.len(),
+            u16::MAX
+        ));
+    }
+    for (field, s) in &styles {
+        if s.asset.is_empty() {
+            return Err(format!("{field}.asset must not be empty"));
+        }
+        if !(1..=4).contains(&s.length) {
+            return Err(format!(
+                "{field}.length must be 1 to 4 cells, got {}",
+                s.length
+            ));
+        }
+        if !(s.width.is_finite() && s.width > 0.) {
+            return Err(format!(
+                "{field}.width must be greater than 0, got {}",
+                s.width
+            ));
+        }
+        if s.width > 3. * tile {
+            return Err(format!(
+                "{field}.width must be at most three tiles ({}), got {}",
+                3. * tile,
+                s.width
+            ));
+        }
+        let cells = s.length as f32 * tile;
+        if !(s.run.is_finite() && s.run > cells - tile && s.run <= cells) {
+            return Err(format!(
+                "{field}.run must be more than {} and at most {cells} (length {} cells), got {}",
+                cells - tile,
+                s.length,
+                s.run
+            ));
+        }
+        if !s.ascent_offset.is_finite() {
+            return Err(format!("{field}.ascent_offset must be finite"));
+        }
+        if !(s.pick_half_height.is_finite() && s.pick_half_height > 0.) {
+            return Err(format!(
+                "{field}.pick_half_height must be greater than 0, got {}",
+                s.pick_half_height
+            ));
+        }
+        if let Some(r) = s.ramp {
+            let finite = [
+                r.half_width,
+                r.tread_half_width,
+                r.tread_lift,
+                r.rail_lift,
+                r.bottom,
+            ]
+            .iter()
+            .chain(r.rail_height.iter())
+            .all(|v| v.is_finite());
+            if !finite {
+                return Err(format!("{field}.ramp numbers must be finite"));
+            }
+            if !(r.tread_half_width > 0. && r.tread_half_width <= r.half_width) {
+                return Err(format!(
+                    "{field}.ramp.tread_half_width must be greater than 0 and at most half_width"
+                ));
+            }
+            if r.rail_height.is_some_and(|h| h <= 0.) {
+                return Err(format!("{field}.ramp.rail_height must be greater than 0"));
+            }
+        }
+        let overhang = s.width / 2. - tile / 2.;
+        if overhang > walls.pick_half_depth && !s.clear_sides {
+            return Err(format!(
+                "{field}.clear_sides must be true: the model overhangs its cells by {overhang}, \
+                 more than walls.pick_half_depth {}",
+                walls.pick_half_depth
+            ));
+        }
+    }
+    validate_ids(
+        "stairs.styles",
+        "id",
+        styles.iter().map(|(_, s)| s.id.as_str()),
+    )?;
+    Ok(styles.into_iter().map(|(_, s)| s).collect())
 }
 
 /// Checks that each junction's `base_mask` has the shape its slot implies.
@@ -731,20 +1226,47 @@ mod tests {
             close(max.y, p.walls.height),
             "walls.junctions.straight vs walls.height: {max}"
         );
-        let (min, max) = bounds(&p.stairs.asset);
-        assert!(
-            close(max.z - min.z, p.grid.tile),
-            "stairs.asset depth vs grid.tile: {min} {max}"
-        );
-        assert!(
-            (max.y - 2. * p.stairs.pick_half_height).abs() < 1e-3,
-            "stairs.pick_half_height: {min} {max}"
-        );
-        if let Some(ramp) = &p.stairs.ramp {
+        for (i, s) in p.stair_styles().iter().enumerate() {
+            let (min, max) = bounds(&s.asset);
+            let name = format!("stairs.styles[{i}] {}", s.id);
             assert!(
-                (ramp.half_width - max.x).abs() < 1e-3,
-                "stairs.ramp.half_width: {min} {max}"
+                (max.z - min.z - s.run).abs() < 1e-3,
+                "{name}: model depth vs run {}: {min} {max}",
+                s.run
             );
+            assert!(
+                (max.x - min.x - s.width).abs() < 1e-3,
+                "{name}: model width vs width {}: {min} {max}",
+                s.width
+            );
+            assert!(
+                (max.y - 2. * s.pick_half_height).abs() < 1e-3,
+                "{name}: pick_half_height: {min} {max}"
+            );
+            assert!(
+                s.run <= s.length as f32 * p.grid.tile + 1e-3,
+                "{name}: run {} is longer than its {} cells",
+                s.run,
+                s.length
+            );
+            if let Some(ramp) = &s.ramp {
+                assert!(
+                    (ramp.half_width - max.x).abs() < 1e-3,
+                    "{name}: ramp.half_width: {min} {max}"
+                );
+            }
+        }
+        for (i, style) in p.floors.styles.iter().enumerate() {
+            let Some(corner) = &style.corner else {
+                continue;
+            };
+            for asset in std::iter::once(&corner.asset).chain(&corner.quarters) {
+                let (min, max) = bounds(asset);
+                assert!(
+                    close(max.x - min.x, p.half_tile()) && close(max.z - min.z, p.half_tile()),
+                    "floors.styles[{i}] corner model {asset} is not a tile/2 square: {min} {max}"
+                );
+            }
         }
         for (kind, def) in p.props.iter().enumerate() {
             assert!(
@@ -772,6 +1294,76 @@ mod tests {
         };
         let pack = Pack::load(Path::new(&path)).unwrap_or_else(|e| panic!("{e}"));
         check_manifest_against_models(&pack);
+    }
+
+    #[test]
+    fn kaykit_stair_styles_match_editor_order() {
+        let ids: Vec<_> = get().stair_styles().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["Narrow", "Stone", "Wide", "Long", "Wood", "Walled"]);
+        let narrow = &get().stair_styles()[0];
+        assert_eq!(narrow.asset, "stairs_narrow");
+        assert_eq!((narrow.length, narrow.width, narrow.run), (1, 4., 4.));
+        assert_eq!(narrow.ascent_offset, 2.);
+        let wide = &get().stair_styles()[2];
+        assert!(wide.clear_sides);
+        let long = &get().stair_styles()[3];
+        assert_eq!((long.length, long.run), (2, 8.));
+    }
+
+    #[test]
+    fn legacy_one_stair_form_resolves_to_one_style() {
+        let tiny = Pack::parse(&tiny_text(), PathBuf::new()).unwrap();
+        let styles = tiny.stair_styles();
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].id, "Stairs");
+        assert_eq!(styles[0].asset, "stairs_wood");
+        assert_eq!(
+            (styles[0].length, styles[0].width, styles[0].run),
+            (1, 2., 2.)
+        );
+        assert_eq!(styles[0].ascent_offset, 1.);
+        assert_eq!(styles[0].ramp, None);
+    }
+
+    #[test]
+    fn stair_style_validation_errors() {
+        let parse = |text: &str| Pack::parse(text, PathBuf::new()).unwrap_err();
+        let kaykit = kaykit_text();
+        let text = kaykit.replace(
+            "under_floor: \"floor_tile_large\",",
+            "under_floor: \"floor_tile_large\",\n        asset: \"stairs\",",
+        );
+        assert_ne!(text, kaykit);
+        let error = parse(&text);
+        assert!(error.contains("either asset"), "{error}");
+
+        let text = kaykit.replace("id: \"Stone\",", "id: \"narrow\",");
+        assert_ne!(text, kaykit);
+        let error = parse(&text);
+        assert!(error.contains("stairs.styles[1].id"), "{error}");
+
+        let text = kaykit.replace("clear_sides: true,", "");
+        assert_ne!(text, kaykit);
+        let error = parse(&text);
+        assert!(error.contains("stairs.styles[2].clear_sides"), "{error}");
+
+        let text = kaykit.replace("length: Some(2),", "length: Some(0),");
+        assert_ne!(text, kaykit);
+        let error = parse(&text);
+        assert!(error.contains("stairs.styles[3].length"), "{error}");
+
+        let text = kaykit.replace("run: Some(6.0),", "run: Some(3.0),");
+        assert_ne!(text, kaykit);
+        let error = parse(&text);
+        assert!(error.contains("stairs.styles[4].run"), "{error}");
+
+        let start = kaykit
+            .find("        styles: [\n            (\n                id: \"Narrow\"")
+            .unwrap();
+        let end = start + kaykit[start..].find("        ],\n").unwrap() + "        ],\n".len();
+        let text = format!("{}{}", &kaykit[..start], &kaykit[end..]);
+        let error = parse(&text);
+        assert!(error.contains("stairs.styles must not be empty"), "{error}");
     }
 
     #[test]
@@ -1015,6 +1607,92 @@ mod tests {
         Pack::parse(&text, PathBuf::new()).unwrap();
     }
 
+    #[test]
+    fn kaykit_corner_pieces_parse() {
+        use crate::rooms::Corner;
+        let styles = &get().floors.styles;
+        assert!(styles.iter().all(|s| s.corner.is_some()));
+        let stone = styles[0].corner.as_ref().unwrap();
+        assert_eq!(
+            (
+                stone.asset.as_str(),
+                stone.cuts,
+                stone.open,
+                &stone.quarters
+            ),
+            ("floor_tile_small_corner", Corner::SW, true, &None)
+        );
+        let dirt = styles[1].corner.as_ref().unwrap();
+        assert_eq!(
+            (dirt.asset.as_str(), dirt.cuts, dirt.open),
+            ("floor_dirt_small_corner", Corner::NE, false)
+        );
+        let grate = styles[4].corner.as_ref().unwrap();
+        assert!(grate.open);
+        assert_eq!(grate.quarters.as_deref(), Some("floor_tile_small"));
+        let fields: Vec<_> = styles[4].assets().into_iter().map(|(f, _)| f).collect();
+        assert_eq!(
+            fields,
+            [
+                "recipe.block",
+                "recipe.single",
+                "corner.asset",
+                "corner.quarters"
+            ]
+        );
+    }
+
+    #[test]
+    fn corner_without_quarters_on_a_block_style_is_an_error() {
+        let text = kaykit_text().replacen(
+            "cuts: SW, quarters: Some(\"floor_tile_small\")",
+            "cuts: SW",
+            1,
+        );
+        let error = Pack::parse(&text, PathBuf::new()).unwrap_err();
+        assert!(
+            error.contains("floors.styles[4].corner.quarters is required"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn empty_corner_asset_is_an_error() {
+        let text = kaykit_text().replacen(
+            "corner: Some((asset: \"floor_tile_small_corner\"",
+            "corner: Some((asset: \"\"",
+            1,
+        );
+        let error = Pack::parse(&text, PathBuf::new()).unwrap_err();
+        assert!(
+            error.contains("floors.styles[0].corner.asset must not be empty"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn missing_corner_model_is_reported_by_field() {
+        let models = default_path().parent().unwrap().join("Assets/gltf");
+        let text = tiny_text()
+            .replace(
+                "\"../../../../dungeon_pack/Assets/gltf\"",
+                &format!("{:?}", models.display().to_string()),
+            )
+            .replace(
+                "recipe: Single(asset: \"floor_tile_small\", rotate: false),",
+                "recipe: Single(asset: \"floor_tile_small\", rotate: false),\n\
+                 corner: Some((asset: \"no_such_corner\", cuts: SW, quarters: Some(\"floor_tile_small\"))),",
+            );
+        assert!(text.contains("no_such_corner"));
+        let path =
+            std::env::temp_dir().join(format!("tiny_pack_corner_{}.ron", std::process::id()));
+        std::fs::write(&path, &text).unwrap();
+        let error = Pack::load(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("floors.styles[0].corner.asset"), "{error}");
+        assert!(error.contains("no_such_corner.gltf"), "{error}");
+    }
+
     fn tiny_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/testdata/tiny_pack.ron")
     }
@@ -1063,6 +1741,7 @@ mod tests {
             &WallOverrides::new(),
             &BTreeSet::new(),
             &vec![],
+            &BTreeSet::new(),
         );
         let junction_assets: BTreeSet<_> = plain.iter().map(|p| p.asset.as_str()).collect();
         assert_eq!(
@@ -1122,6 +1801,94 @@ mod tests {
             ])),
             "{assets:?}"
         );
+    }
+
+    #[test]
+    fn lighting_defaults_when_absent() {
+        let tiny = Pack::parse(&tiny_text(), PathBuf::new()).unwrap();
+        assert!(!tiny_text().contains("lighting"));
+        assert_eq!(tiny.lighting, Lighting::default());
+    }
+
+    #[test]
+    fn lighting_defaults_are_the_plain_editor_look() {
+        let defaults = Lighting::default();
+        assert_eq!(defaults.background, [0.035, 0.045, 0.065]);
+        assert_eq!(defaults.ambient.brightness, 400.);
+        assert_eq!(defaults.sun.illuminance, 8000.);
+        assert_eq!(defaults.fill, None);
+        assert_eq!(defaults.tonemapping, Tonemap::TonyMcMapface);
+        assert_eq!(defaults.exposure_ev100, 9.7);
+        assert_eq!(defaults.bloom, None);
+        assert!(validate_lighting(&defaults).is_ok());
+    }
+
+    #[test]
+    fn kaykit_pack_tunes_its_own_lighting() {
+        let pack = Pack::load(&default_path()).unwrap();
+        let lighting = &pack.lighting;
+        assert_ne!(*lighting, Lighting::default());
+        assert!(lighting.fill.is_some());
+        assert!(lighting.bloom.is_some());
+        assert_eq!(lighting.tonemapping, Tonemap::KhronosPbrNeutral);
+    }
+
+    #[test]
+    fn partial_lighting_section_fills_defaults() {
+        let tiny = tiny_text();
+        let text = tiny.replacen(
+            "props: [",
+            "lighting: (exposure_ev100: 11.0, sun: (illuminance: 5000.0), \
+             bloom: Some((threshold: 2.0))), props: [",
+            1,
+        );
+        assert_ne!(text, tiny);
+        let lighting = &Pack::parse(&text, PathBuf::new()).unwrap().lighting;
+        let defaults = Lighting::default();
+        assert_eq!(lighting.exposure_ev100, 11.);
+        assert_eq!(lighting.sun.illuminance, 5000.);
+        assert_eq!(lighting.sun.direction, defaults.sun.direction);
+        assert_eq!(lighting.ambient, defaults.ambient);
+        assert_eq!(lighting.background, defaults.background);
+        let bloom = lighting.bloom.as_ref().unwrap();
+        assert_eq!(bloom.threshold, 2.);
+        assert_eq!(bloom.intensity, GlowDef::default().intensity);
+    }
+
+    #[test]
+    fn lighting_validation_errors() {
+        let tiny = tiny_text();
+        let parse = |section: &str| {
+            let text = tiny.replacen("props: [", &format!("lighting: ({section}), props: ["), 1);
+            assert_ne!(text, tiny);
+            Pack::parse(&text, PathBuf::new()).unwrap_err()
+        };
+        for (section, field) in [
+            ("sun: (illuminance: -1.0)", "lighting.sun.illuminance"),
+            (
+                "sun: (direction: (0.0, 0.0, 0.0))",
+                "lighting.sun.direction",
+            ),
+            (
+                "fill: Some((direction: (0.0, 0.0, 0.0)))",
+                "lighting.fill.direction",
+            ),
+            ("background: (1.5, 0.0, 0.0)", "lighting.background"),
+            (
+                "ambient: (color: (0.0, -0.1, 0.0))",
+                "lighting.ambient.color",
+            ),
+            ("ambient: (brightness: -5.0)", "lighting.ambient.brightness"),
+            ("exposure_ev100: inf", "lighting.exposure_ev100"),
+            ("bloom: Some((intensity: -0.1))", "lighting.bloom.intensity"),
+        ] {
+            let error = parse(section);
+            assert!(error.contains(field), "{section}: {error}");
+        }
+        let error = parse("glow: 1.0");
+        assert!(error.contains("glow"), "{error}");
+        let error = parse("sun: (brightness: 1.0)");
+        assert!(error.contains("brightness"), "{error}");
     }
 
     #[test]

@@ -24,7 +24,7 @@ Coordinates:
   Rotations are quarter turns 0-3 (90, 180, 270 also accepted).
 
 Output is JSON on stdout. Failures print {\"error\": ...} on stderr and exit 1.
-Run `dungeon-cli catalog` for prop kinds, wall styles and floor styles.";
+Run `dungeon-cli catalog` for prop kinds and wall, floor and stair styles.";
 
 #[derive(Parser)]
 #[command(
@@ -60,14 +60,14 @@ enum Command {
         #[arg(long)]
         section: Option<String>,
     },
-    /// Prop kinds, wall styles, floor styles and coordinate conventions
+    /// Prop kinds, wall, floor and stair styles, and coordinate conventions
     Catalog,
     /// Create or remove rectangular room floor
     Room {
         #[command(subcommand)]
         action: RoomCmd,
     },
-    /// Add, remove or rotate a one-tile stair to the floor above
+    /// Add, remove, rotate or restyle a stair to the floor above
     Stairs {
         #[command(subcommand)]
         action: StairsCmd,
@@ -83,6 +83,18 @@ enum Command {
         style: String,
         #[command(flatten)]
         rect: Rect,
+    },
+    /// Cut a diagonal corner off a room cell (ne/se/sw/nw/none; omit to cycle)
+    Corner {
+        /// Cell x
+        x: i32,
+        /// Cell z
+        z: i32,
+        /// ne (+X/-Z), se (+X/+Z), sw (-X/+Z), nw (-X/-Z) or none; omit to cycle to the next allowed corner
+        corner: Option<String>,
+        /// Cycle backwards
+        #[arg(long)]
+        left: bool,
     },
     /// Replace one wall section with a style (see `dungeon-cli catalog`; e.g. Door in the bundled KayKit pack)
     Wall {
@@ -222,13 +234,24 @@ enum RoomCmd {
 
 #[derive(Subcommand)]
 enum StairsCmd {
-    /// Turn a room tile into stairs rising to the floor above
+    /// Turn a room tile into stairs rising to the floor above (the tile is the
+    /// stair's high end; longer styles also cover the tiles behind it)
     Add {
         x: i32,
         z: i32,
         /// Direction of ascent in quarter turns (0 = toward -Z)
         #[arg(long, default_value_t = 0)]
         rotation: i32,
+        /// Stair style name or index (see `dungeon-cli catalog`, e.g. Wide or Long in the bundled KayKit pack); defaults to the first style
+        #[arg(long)]
+        style: Option<String>,
+    },
+    /// Change the style of the stairs on a tile, keeping their base and rotation
+    Style {
+        x: i32,
+        z: i32,
+        /// Stair style name or index (see `dungeon-cli catalog`)
+        style: String,
     },
     /// Turn stairs back into floor
     Remove { x: i32, z: i32 },
@@ -638,10 +661,23 @@ fn run(cli: Cli) -> Result<Value, Failure> {
             RoomCmd::Remove { rect } => client.call("editor.room.remove", rect.params(height)?),
         },
         Command::Stairs { action } => match action {
-            StairsCmd::Add { x, z, rotation } => {
+            StairsCmd::Add {
+                x,
+                z,
+                rotation,
+                style,
+            } => {
                 let mut p = cell(x, z);
                 p["rotation"] = json!(rotation);
+                if let Some(style) = style {
+                    p["style"] = style_value(&style);
+                }
                 client.call("editor.stairs.add", p)
+            }
+            StairsCmd::Style { x, z, style } => {
+                let mut p = cell(x, z);
+                p["style"] = style_value(&style);
+                client.call("editor.stairs.style", p)
             }
             StairsCmd::Remove { x, z } => client.call("editor.stairs.remove", cell(x, z)),
             StairsCmd::Rotate { x, z, left, to, .. } => {
@@ -658,6 +694,16 @@ fn run(cli: Cli) -> Result<Value, Failure> {
             let mut p = rect.params(height)?;
             p["style"] = style_value(&style);
             client.call("editor.floor.paint", p)
+        }
+        Command::Corner { x, z, corner, left } => {
+            let mut p = cell(x, z);
+            if let Some(corner) = corner {
+                p["corner"] = corner.parse::<u8>().map_or(json!(corner), Value::from);
+            }
+            if left {
+                p["direction"] = json!("left");
+            }
+            client.call("editor.floor.corner", p)
         }
         Command::Wall { x, z, side, style } => {
             let mut p = edge(x, z, &side);

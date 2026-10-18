@@ -210,7 +210,7 @@ fn mounted_edge(level: &Snapshot, prop: &Prop, mount: WallMount) -> Result<Edge,
     if along.abs() + half > pack.half_tile() + 0.001 {
         return Err("Wall prop does not fit on this wall section");
     }
-    if !rooms::wall_edges(&level.rooms, &level.regions, &level.stairs).contains(&edge) {
+    if !level.wall_edges().contains(&edge) {
         return Err("Mount wall props on a wall");
     }
     if level.walls.get(&edge).is_some_and(|s| s.is_open()) {
@@ -246,20 +246,32 @@ pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<
         {
             return Err("Place on solid room floor");
         }
+        // A cut corner has no floor in its missing triangle.
+        if floors::cut_overlaps(&level.floors, bounds.0, bounds.1, prop.position[1]) {
+            return Err("Place on solid room floor");
+        }
         if cells
             .iter()
-            .any(|c| level.stairs.iter().any(|s| s.required_cells().contains(c)))
+            .any(|c| level.stairs.iter().any(|s| s.reserved_cells().contains(c)))
         {
             return Err("Keep stairs and landings clear");
         }
     } else if support_prop(level, Vec3::from_array(prop.position), ignore).is_none() {
         return Err("Place on the floor or on top of another prop");
     }
+    // Stairs wider than their cell overhang the cells beside them.
+    if level
+        .stairs
+        .iter()
+        .any(|s| s.style.def().width > pack.grid.tile + 1e-3 && overlap(bounds, s.world_bounds()))
+    {
+        return Err("Keep stairs and landings clear");
+    }
     if level.spawn.is_some_and(|c| spawn_overlap(prop, c)) {
         return Err("Keep the spawn point clear");
     }
     if prop.mount().is_none() {
-        let edges = rooms::wall_edges(&level.rooms, &level.regions, &level.stairs);
+        let edges = level.wall_edges();
         let (along, up, depth) = (
             pack.half_tile(),
             pack.walls.height / 2.,
@@ -344,7 +356,7 @@ pub fn under_cursor(
         rotation,
     };
     if mount_of(kind).is_some() {
-        let edges = rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs);
+        let edges = editor.wall_edges();
         let Some(edge) = walls::pick_edge(origin, direction, &edges, height) else {
             return fallback;
         };
@@ -414,14 +426,9 @@ pub fn placements(level: &Snapshot) -> Vec<Placement> {
     out
 }
 pub fn pick(editor: &Editor, origin: Vec3, direction: Vec3) -> Option<usize> {
-    let wall_distance = walls::pick_edge(
-        origin,
-        direction,
-        &rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs),
-        editor.height,
-    )
-    .and_then(|e| walls::edge_distance(origin, direction, e))
-    .unwrap_or(f32::INFINITY);
+    let wall_distance = walls::pick_edge(origin, direction, &editor.wall_edges(), editor.height)
+        .and_then(|e| walls::edge_distance(origin, direction, e))
+        .unwrap_or(f32::INFINITY);
     editor
         .props
         .iter()
@@ -597,6 +604,94 @@ mod tests {
         assert!(!e.place_prop(prop(kind("barrel_small"), 0., 0.), None));
         assert!(!e.place_prop(prop(kind("barrel_small"), 0., 4.), None));
     }
+    #[test]
+    fn props_stay_clear_of_wide_stairs_and_their_side_cells() {
+        let mut e = editor();
+        let barrel = kind("barrel_small");
+        // A wide stair on the middle row: its sides are (-1, 0, 0) and (1, 0, 0).
+        let wide = Stair {
+            style: rooms::stair_style("Wide"),
+            ..Stair::new(Cell([0, 0, 0]), 0)
+        };
+        let plan = e
+            .plan_stair_change(
+                FloorSelection {
+                    start: wide.base,
+                    end: wide.base,
+                },
+                Some(wide),
+            )
+            .unwrap();
+        e.restore(plan);
+        assert_eq!(
+            validate(&e.snapshot(), &prop(barrel, 4., 0.), None),
+            Err("Keep stairs and landings clear")
+        );
+        assert_eq!(
+            validate(&e.snapshot(), &prop(barrel, -4.5, 0.5), None),
+            Err("Keep stairs and landings clear")
+        );
+        assert!(validate(&e.snapshot(), &prop(barrel, 4., -4.), None).is_ok());
+        // A stone stair overhangs its cell by half a unit: a prop in the next
+        // cell of the same room must keep off its rail.
+        let mut e = editor();
+        let stone = Stair {
+            style: rooms::stair_style("Stone"),
+            ..Stair::new(Cell([0, 0, 0]), 0)
+        };
+        let plan = e
+            .plan_stair_change(
+                FloorSelection {
+                    start: stone.base,
+                    end: stone.base,
+                },
+                Some(stone),
+            )
+            .unwrap();
+        e.restore(plan);
+        let half = prop(barrel, 0., 0.).bounds().unwrap();
+        let x = 2. + (half.1.x - half.0.x) / 2. + 0.1;
+        assert_eq!(
+            validate(&e.snapshot(), &prop(barrel, x, 0.), None),
+            Err("Keep stairs and landings clear")
+        );
+        assert!(validate(&e.snapshot(), &prop(barrel, x + 0.5, 0.), None).is_ok());
+        // Narrow stairs keep the old cell-only rule.
+        let mut e = editor();
+        e.apply_floor_action(
+            FloorSelection {
+                start: Cell([0, 0, 0]),
+                end: Cell([0, 0, 0]),
+            },
+            FloorAction::Stairs,
+        );
+        assert!(validate(&e.snapshot(), &prop(barrel, x, 0.), None).is_ok());
+    }
+
+    #[test]
+    fn props_keep_off_the_missing_triangle_of_a_cut_corner() {
+        let mut e = editor();
+        let chest = kind("chest");
+        let over_cut = prop(chest, 4.8, -4.8);
+        let kept = prop(chest, 2.9, -2.9);
+        assert_eq!(validate(&e.snapshot(), &over_cut, None), Ok(()));
+        assert!(e.place_prop(over_cut.clone(), None));
+        assert_eq!(
+            e.set_corner(Cell([1, 0, -1]), Some(rooms::Corner::NE)),
+            Ok(true)
+        );
+        // The cut removed the chest standing over it; undo brings it back.
+        assert!(e.props.is_empty());
+        assert_eq!(
+            validate(&e.snapshot(), &over_cut, None),
+            Err("Place on solid room floor")
+        );
+        assert_eq!(validate(&e.snapshot(), &kept, None), Ok(()));
+        let snapshot = e.undo.pop().unwrap();
+        e.restore(snapshot);
+        assert_eq!(e.props, vec![over_cut]);
+    }
+
     #[test]
     fn floor_edits_prune_supported_props_and_undo_restores_them() {
         let mut e = editor();

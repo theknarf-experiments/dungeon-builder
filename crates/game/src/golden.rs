@@ -1,12 +1,12 @@
 //! Characterisation tests that pin the generated level output for the bundled pack.
 //!
 //! `busy_editor` builds a level touching every placement branch (all junction
-//! types, every wall style, all stair rotations, every floor recipe and every
-//! prop). The goldens in `src/testdata` must stay byte-identical; regenerate
+//! types, every wall style, all stair rotations and styles, every floor recipe
+//! and every prop). The goldens in `src/testdata` must stay byte-identical; regenerate
 //! them with `UPDATE_GOLDEN=1` only when output is meant to change.
 use crate::{
     Editor, FloorAction, FloorSelection, physics, props,
-    rooms::{self, Cell, Stair},
+    rooms::{self, Cell, Corner, Stair, StairStyle},
     walls::{WallOverrides, WallStyle},
 };
 use std::collections::BTreeSet;
@@ -52,13 +52,14 @@ pub(crate) fn busy_editor() -> Editor {
         rooms::add_stair(
             &mut e.rooms,
             &mut e.stairs,
-            Stair { base, rotation },
+            Stair::new(base, rotation),
             &mut e.regions,
         )
         .expect("golden stair");
     }
     // Walls: spread every non-plain style over the ground-floor edges.
-    let edges: Vec<_> = rooms::wall_edges(&e.rooms, &e.regions, &e.stairs)
+    let edges: Vec<_> = e
+        .wall_edges()
         .into_iter()
         .filter(|edge| edge.vertex.0[1] == 0)
         .collect();
@@ -82,6 +83,50 @@ pub(crate) fn busy_editor() -> Editor {
         (5, (11, 4, 12, 5)),
     ] {
         assert!(e.paint_floor(rect(x0, z0, x1, z1, 0), style));
+    }
+    // Corners, after walls so the wall styles keep their edges: open cuts on
+    // outer room corners (Stone and Wood from the recipe's small pieces, Grate
+    // and Spikes with quarter tiles) and a dirt edge inside the Dirt patch.
+    for (style, (x0, z0, x1, z1, y)) in [
+        (2, (23, 0, 23, 0, 0)),
+        (4, (1, 1, 2, 2, 4)),
+        (6, (18, 13, 18, 13, 0)),
+    ] {
+        assert!(e.paint_floor(rect(x0, z0, x1, z1, y), style));
+    }
+    for (cell, corner) in [
+        (Cell([11, 0, 0]), Corner::NE),
+        (Cell([1, 0, 1]), Corner::NE),
+        (Cell([23, 0, 0]), Corner::NE),
+        (Cell([2, 4, 2]), Corner::SE),
+        (Cell([18, 0, 13]), Corner::SE),
+    ] {
+        assert_eq!(e.set_corner(cell, Some(corner)), Ok(true), "{cell:?}");
+    }
+    // Every non-default stair style in room E, added last so the rooms, walls and
+    // floors above keep their output. Upper rooms beside the Stone and Wide
+    // stairwells keep the walls hiding Stone's overhang and the Wide stairwell's
+    // floorless side cells in the fixture; Long and Wood cover two cells.
+    for (x0, z0, x1, z1, y) in [
+        (30, 0, 46, 4, 0), // E
+        (30, 0, 32, 2, 4), // over Stone
+        (33, 0, 37, 2, 4), // over Wide
+    ] {
+        assert!(e.apply_floor_action(rect(x0, z0, x1, z1, y), FloorAction::Create));
+    }
+    for (id, base) in [
+        ("Stone", Cell([31, 0, 2])),
+        ("Wide", Cell([35, 0, 2])),
+        ("Long", Cell([40, 0, 1])),
+        ("Wood", Cell([43, 0, 1])),
+        ("Walled", Cell([45, 0, 2])),
+    ] {
+        let stair = Stair {
+            style: rooms::stair_style(id),
+            ..Stair::new(base, 0)
+        };
+        rooms::add_stair(&mut e.rooms, &mut e.stairs, stair, &mut e.regions)
+            .unwrap_or_else(|err| panic!("golden {id} stair: {err}"));
     }
     // Props are pushed directly (no validation) so every kind is present.
     for k in 0..props::types().len() {
@@ -177,9 +222,12 @@ fn kaykit_placements_are_stable() {
         "floor_tile_big_grate",
         "floor_tile_big_grate_open",
         "floor_tile_big_spikes",
+        "floor_tile_small_corner",
+        "floor_dirt_small_corner",
     ];
     expected.extend(WallStyle::all().filter(|s| !s.is_open()).map(|s| s.asset()));
     expected.extend(props::types().iter().map(|t| t.model()));
+    expected.extend(StairStyle::all().map(|s| s.def().asset.as_str()));
     let missing: Vec<_> = expected.iter().filter(|a| !assets.contains(*a)).collect();
     assert!(missing.is_empty(), "fixture misses assets: {missing:?}");
     assert_golden("kaykit_placements.txt", &text);

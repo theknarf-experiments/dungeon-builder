@@ -1,8 +1,8 @@
 //! Store floor intent per cell; generate native-sized models from room topology.
 use crate::{
     FloorSelection, Placement, Role, Snapshot,
-    pack::{self, FloorRecipe, FloorStyleDef, Pack},
-    rooms::{self, Cell, Stair},
+    pack::{self, FloorCorner, FloorRecipe, FloorStyleDef, Pack},
+    rooms::{self, Cell, Corner, Edge, Regions, Stair},
 };
 use bevy::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,20 +11,20 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn styles() -> &'static [FloorStyleDef] {
     &pack::get().floors.styles
 }
+/// What a cell's floor differs in from the default: its style and, optionally,
+/// one diagonally cut corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Patch {
     pub style: usize,
+    pub corner: Option<Corner>,
 }
+/// Cells whose floor is not the default style without a corner.
 pub type Overrides = BTreeMap<Cell, Patch>;
 pub fn eligible(level: &Snapshot, selection: FloorSelection) -> bool {
     selection.cells().is_some_and(|cells| {
-        cells.iter().all(|c| {
-            level.rooms.contains(c)
-                && !level
-                    .stairs
-                    .iter()
-                    .any(|s| s.base == *c || s.opening() == *c)
-        })
+        cells
+            .iter()
+            .all(|c| level.rooms.contains(c) && !level.stairs.iter().any(|s| s.replaces_floor(*c)))
     })
 }
 pub fn paint(
@@ -37,18 +37,138 @@ pub fn paint(
     }
     let mut next = level.floors.clone();
     for cell in selection.cells().unwrap() {
-        if style == 0 {
+        let corner = corner_of(&next, cell);
+        if style == 0 && corner.is_none() {
             next.remove(&cell);
         } else {
-            next.insert(cell, Patch { style });
+            next.insert(cell, Patch { style, corner });
         }
     }
+    // A corner the new style cannot have (an open cut needs a corner piece
+    // that the style may lack) is dropped.
+    prune(&mut next, &level.rooms, &level.stairs);
     Ok(next)
 }
+/// Drops patches off room floor or under stairs, corners that are no longer
+/// allowed, and patches left with nothing to say.
 pub fn prune(floors: &mut Overrides, cells: &BTreeSet<Cell>, stairs: &BTreeSet<Stair>) {
-    floors.retain(|c, _| {
-        cells.contains(c) && !stairs.iter().any(|s| s.base == *c || s.opening() == *c)
-    });
+    floors.retain(|c, _| cells.contains(c) && !stairs.iter().any(|s| s.replaces_floor(*c)));
+    for (cell, patch) in floors.iter_mut() {
+        if let Some(corner) = patch.corner
+            && corner_allowed_in(cells, stairs, *cell, corner, patch.style).is_err()
+        {
+            patch.corner = None;
+        }
+    }
+    floors.retain(|_, p| p.style != 0 || p.corner.is_some());
+}
+/// The corner piece of floor style `style` in the installed pack, if it has one.
+pub fn corner_def(style: usize) -> Option<&'static FloorCorner> {
+    styles().get(style).and_then(|s| s.corner.as_ref())
+}
+pub fn corner_of(floors: &Overrides, cell: Cell) -> Option<Corner> {
+    floors.get(&cell).and_then(|p| p.corner)
+}
+/// Whether `cell`, painted `style`, may have `corner` cut. Open cuts need an
+/// outer room corner: no room cell across either edge or diagonally beyond.
+pub fn corner_allowed_in(
+    rooms: &BTreeSet<Cell>,
+    stairs: &BTreeSet<Stair>,
+    cell: Cell,
+    corner: Corner,
+    style: usize,
+) -> Result<(), &'static str> {
+    if !rooms.contains(&cell) {
+        return Err("Select a room cell");
+    }
+    if stairs.iter().any(|s| s.reserved_cells().contains(&cell)) {
+        return Err("Keep stairs and landings uncut");
+    }
+    let def = corner_def(style).ok_or("This floor style has no corner piece")?;
+    if def.open && corner.neighbours(cell).iter().any(|c| rooms.contains(c)) {
+        return Err("Cut corners need an outer room corner");
+    }
+    Ok(())
+}
+/// [`corner_allowed_in`] for a whole level.
+pub fn corner_allowed(
+    level: &Snapshot,
+    cell: Cell,
+    corner: Corner,
+    style: usize,
+) -> Result<(), &'static str> {
+    corner_allowed_in(&level.rooms, &level.stairs, cell, corner, style)
+}
+/// The corners `cell` may have with its current floor style.
+pub fn corner_options(level: &Snapshot, cell: Cell) -> Vec<Corner> {
+    let style = kind(&level.floors, cell);
+    Corner::ALL
+        .into_iter()
+        .filter(|c| corner_allowed(level, cell, *c, style).is_ok())
+        .collect()
+}
+/// Cells with an open (cut-away) corner under `pack`'s floor styles.
+pub fn open_corners_with(pack: &Pack, floors: &Overrides) -> Vec<(Cell, Corner)> {
+    floors
+        .iter()
+        .filter_map(|(cell, patch)| {
+            let open = pack
+                .floors
+                .styles
+                .get(patch.style)
+                .and_then(|s| s.corner.as_ref())
+                .is_some_and(|c| c.open);
+            patch.corner.filter(|_| open).map(|corner| (*cell, corner))
+        })
+        .collect()
+}
+pub fn open_corners(floors: &Overrides) -> Vec<(Cell, Corner)> {
+    open_corners_with(pack::get(), floors)
+}
+/// Wall edges left open by cut corners: both edges meeting at each cut.
+pub fn open_edges_with(pack: &Pack, floors: &Overrides) -> BTreeSet<Edge> {
+    open_corners_with(pack, floors)
+        .into_iter()
+        .flat_map(|(cell, corner)| corner.edges(cell))
+        .collect()
+}
+pub fn open_edges(floors: &Overrides) -> BTreeSet<Edge> {
+    open_edges_with(pack::get(), floors)
+}
+/// The level's effective wall edges: room boundaries minus stair openings and
+/// the edges opened by cut corners.
+pub fn walls(
+    rooms: &BTreeSet<Cell>,
+    regions: &Regions,
+    stairs: &BTreeSet<Stair>,
+    floors: &Overrides,
+) -> BTreeSet<Edge> {
+    let cut = open_edges(floors);
+    rooms::wall_edges(rooms, regions, stairs)
+        .into_iter()
+        .filter(|e| !cut.contains(e))
+        .collect()
+}
+/// Whether the box `min..max` (in xz) on storey `y` reaches over the missing
+/// triangle of a cut corner. The triangle's right angle is the cell corner and
+/// its legs run half a tile along both edges.
+pub fn cut_overlaps(floors: &Overrides, min: Vec3, max: Vec3, y: f32) -> bool {
+    let legs = pack::get().half_tile();
+    open_corners(floors)
+        .into_iter()
+        .filter(|(cell, _)| cell.0[1] as f32 == y)
+        .any(|(cell, corner)| {
+            let v = corner.vertex(cell);
+            let (sx, sz) = corner.sign();
+            // Distances from the corner into the cell along each axis.
+            let range = |v: f32, lo: f32, hi: f32, s: f32| {
+                let (a, b) = ((v - lo) * s, (v - hi) * s);
+                (a.min(b), a.max(b))
+            };
+            let (lo_x, hi_x) = range(v.x, min.x, max.x, sx);
+            let (lo_z, hi_z) = range(v.z, min.z, max.z, sz);
+            hi_x > 0. && hi_z > 0. && lo_x.max(0.) + lo_z.max(0.) < legs
+        })
 }
 pub fn at(floors: &Overrides, cell: Cell) -> Option<(Cell, Patch)> {
     floors.get(&cell).copied().map(|p| (cell, p))
@@ -90,8 +210,14 @@ pub(crate) fn placements_with(pack: &Pack, level: &Snapshot) -> Vec<Placement> {
         &level.walls,
         &level.stairs,
         &level.regions,
+        &open_edges_with(pack, &level.floors),
     );
-    let openings: BTreeSet<_> = level.stairs.iter().map(|s| s.opening()).collect();
+    let openings: BTreeSet<_> = level
+        .stairs
+        .iter()
+        .flat_map(|s| std::iter::once(s.opening()).chain(s.upper_sides()))
+        .collect();
+    let footprints: BTreeSet<_> = level.stairs.iter().flat_map(|s| s.footprint()).collect();
     let mut remaining: BTreeSet<_> = level.rooms.difference(&openings).copied().collect();
     let owners: BTreeMap<_, _> = level
         .regions
@@ -99,16 +225,39 @@ pub(crate) fn placements_with(pack: &Pack, level: &Snapshot) -> Vec<Placement> {
         .enumerate()
         .flat_map(|(i, r)| r.iter().map(move |c| (*c, i)))
         .collect();
+    // A cell's corner counts only when its style has a corner piece in `pack`.
+    let cornered = |cell: Cell| -> Option<(Corner, &FloorCorner)> {
+        let patch = level.floors.get(&cell)?;
+        Some((
+            patch.corner?,
+            pack.floors.styles[patch.style].corner.as_ref()?,
+        ))
+    };
     while let Some(cell) = remaining.pop_first() {
         let style = kind(&level.floors, cell);
         let h = seed(cell);
         let center = cell.center();
         let turn = |rotate: bool, v: u32| if rotate { (v % 4) as u8 } else { 0 };
-        if level.stairs.iter().any(|s| s.base == cell) {
+        if footprints.contains(&cell) {
             emit(&mut out, &pack.stairs.under_floor, center, 0);
             continue;
         }
-        match &pack.floors.styles[style].recipe {
+        let recipe = &pack.floors.styles[style].recipe;
+        if let Some((corner, def)) = cornered(cell)
+            && let Some(pieces) = corner_quarters(recipe, def, corner, h)
+        {
+            let quarter = pack.grid.tile / 4.;
+            for (asset, (sx, sz), rotation) in pieces {
+                emit(
+                    &mut out,
+                    asset,
+                    center + Vec3::new(sx * quarter, 0., sz * quarter),
+                    rotation,
+                );
+            }
+            continue;
+        }
+        match recipe {
             FloorRecipe::Single { asset, rotate } => {
                 emit(&mut out, asset, center, turn(*rotate, h));
             }
@@ -127,8 +276,10 @@ pub(crate) fn placements_with(pack: &Pack, level: &Snapshot) -> Vec<Placement> {
                 // Block sections never span material boundaries, rooms, or stair openings.
                 let fits = square.iter().all(|c| {
                     remaining.contains(c)
+                        && !footprints.contains(c)
                         && kind(&level.floors, *c) == style
                         && owners.get(c) == owners.get(&cell)
+                        && cornered(*c).is_none()
                 });
                 if fits {
                     for c in &square {
@@ -185,6 +336,57 @@ pub(crate) fn placements_with(pack: &Pack, level: &Snapshot) -> Vec<Placement> {
         }
     }
     out
+}
+
+/// One quarter-cell piece: its asset, the quarter's direction from the cell
+/// centre as x/z signs, and its rotation.
+type Quarter<'a> = (&'a str, (f32, f32), u8);
+
+/// The four quarter pieces of a cell with `corner`, as (asset, quarter
+/// direction as x/z signs, rotation), in the order a `Mixed` recipe with
+/// `subdivide: 2` lays them. `None` when the style has no piece for the other
+/// quarters (the cell is then laid without its corner).
+fn corner_quarters<'a>(
+    recipe: &'a FloorRecipe,
+    def: &'a FloorCorner,
+    corner: Corner,
+    h: u32,
+) -> Option<Vec<Quarter<'a>>> {
+    let mut pieces = Vec::with_capacity(4);
+    for (i, sign) in [(-1., -1.), (-1., 1.), (1., -1.), (1., 1.)]
+        .into_iter()
+        .enumerate()
+    {
+        if sign == corner.sign() {
+            pieces.push((def.asset.as_str(), sign, corner.turns_from(def.cuts)));
+            continue;
+        }
+        if let Some(quarters) = &def.quarters {
+            pieces.push((quarters.as_str(), sign, 0));
+            continue;
+        }
+        // The recipe's own small piece for this quarter, as an uncut cell
+        // would get it, so a corner changes only its own quarter.
+        let FloorRecipe::Mixed {
+            subdivide: 2,
+            rotate,
+            small,
+            small_modulo,
+            small_fallback,
+            ..
+        } = recipe
+        else {
+            return None;
+        };
+        let variant = h.wrapping_add((i as u32).wrapping_mul(0x9e3779b9));
+        let modulo = small_modulo.unwrap_or(small.len() as u32);
+        let asset = small
+            .get(variant.checked_rem(modulo)? as usize)
+            .or(small_fallback.as_ref())?;
+        let rotation = if *rotate { (variant % 4) as u8 } else { 0 };
+        pieces.push((asset.as_str(), sign, rotation));
+    }
+    Some(pieces)
 }
 
 #[cfg(test)]
@@ -296,6 +498,91 @@ mod tests {
         );
     }
     #[test]
+    fn wide_stairwells_leave_the_upper_cells_beside_them_without_floor() {
+        let mut e = editor();
+        e.apply_floor_action(selection(2, 2), FloorAction::Create);
+        e.apply_floor_action(
+            FloorSelection {
+                start: Cell([0, 4, 0]),
+                end: Cell([2, 4, 1]),
+            },
+            FloorAction::Create,
+        );
+        let stair = Stair {
+            style: rooms::stair_style("Wide"),
+            ..Stair::new(Cell([1, 0, 1]), 0)
+        };
+        let plan = e
+            .plan_stair_change(
+                FloorSelection {
+                    start: stair.base,
+                    end: stair.base,
+                },
+                Some(stair),
+            )
+            .unwrap();
+        let floored: BTreeSet<_> = floor_objects(&plan)
+            .iter()
+            .map(|p| Cell::from_point(Vec3::from_array(p.position), p.position[1] as i32))
+            .collect();
+        for cell in [Cell([0, 4, 1]), Cell([1, 4, 1]), Cell([2, 4, 1])] {
+            assert!(!floored.contains(&cell), "{cell:?}");
+            assert!(!eligible(
+                &plan,
+                FloorSelection {
+                    start: cell,
+                    end: cell
+                }
+            ));
+            assert_eq!(
+                corner_allowed(&plan, cell, Corner::NE, 4),
+                Err("Keep stairs and landings uncut")
+            );
+        }
+        // The rest of the upper room keeps its floor.
+        for x in 0..3 {
+            assert!(floored.contains(&Cell([x, 4, 0])), "{x}");
+        }
+    }
+    #[test]
+    fn long_stairs_lay_their_under_floor_on_every_cell_and_cannot_be_painted() {
+        let mut e = editor();
+        e.apply_floor_action(selection(0, 2), FloorAction::Create);
+        let stair = Stair {
+            style: rooms::stair_style("Long"),
+            ..Stair::new(Cell([0, 0, 0]), 0)
+        };
+        let plan = e.plan_stair_change(selection(0, 0), Some(stair)).unwrap();
+        e.restore(plan);
+        let under = &pack::get().stairs.under_floor;
+        let objects = floor_objects(&e.snapshot());
+        for cell in stair.footprint() {
+            let here: Vec<_> = objects
+                .iter()
+                .filter(|p| Cell::from_point(Vec3::from_array(p.position), 0) == cell)
+                .collect();
+            assert_eq!(here.len(), 1, "{cell:?}: {here:?}");
+            assert_eq!(&here[0].asset, under);
+        }
+        let second = FloorSelection {
+            start: Cell([0, 0, 1]),
+            end: Cell([0, 0, 1]),
+        };
+        assert!(!floors_eligible(&e, second));
+        assert!(!e.paint_floor(second, 1));
+        assert!(floors_eligible(
+            &e,
+            FloorSelection {
+                start: Cell([0, 0, 2]),
+                end: Cell([0, 0, 2]),
+            }
+        ));
+    }
+    fn floors_eligible(e: &Editor, selection: FloorSelection) -> bool {
+        eligible(&e.snapshot(), selection)
+    }
+
+    #[test]
     fn every_type_covers_irregular_rooms_at_native_size_and_loads_collision() {
         let mut e = editor();
         let sel = selection(2, 2);
@@ -387,6 +674,278 @@ mod tests {
         let snapshot = e.undo.pop().unwrap();
         e.restore(snapshot);
         assert_eq!(e.spawn, Some(sel.start));
+    }
+
+    fn cell_selection(cell: Cell) -> FloorSelection {
+        FloorSelection {
+            start: cell,
+            end: cell,
+        }
+    }
+    fn rect(x0: i32, z0: i32, x1: i32, z1: i32) -> FloorSelection {
+        FloorSelection {
+            start: Cell([x0, 0, z0]),
+            end: Cell([x1, 0, z1]),
+        }
+    }
+    /// Floor placements whose centre lies in `cell`.
+    fn floor_in(level: &Snapshot, cell: Cell) -> Vec<Placement> {
+        floor_objects(level)
+            .into_iter()
+            .filter(|p| {
+                Cell::from_point(Vec3::from_array(p.position), p.position[1] as i32) == cell
+            })
+            .collect()
+    }
+
+    #[test]
+    fn open_cuts_need_an_outer_room_corner_and_no_stairs() {
+        let mut e = editor();
+        e.apply_floor_action(rect(0, 0, 2, 1), FloorAction::Create);
+        let level = e.snapshot();
+        let ok = |cell: [i32; 3], corner| corner_allowed(&level, Cell(cell), corner, 0);
+        for (cell, corner) in [
+            ([0, 0, 0], Corner::NW),
+            ([2, 0, 0], Corner::NE),
+            ([0, 0, 1], Corner::SW),
+            ([2, 0, 1], Corner::SE),
+        ] {
+            assert_eq!(ok(cell, corner), Ok(()), "{cell:?} {corner:?}");
+        }
+        let inner = Err("Cut corners need an outer room corner");
+        assert_eq!(ok([0, 0, 0], Corner::NE), inner);
+        assert_eq!(ok([0, 0, 0], Corner::SE), inner);
+        assert_eq!(ok([1, 0, 0], Corner::NE), inner);
+        assert_eq!(ok([1, 0, 1], Corner::SW), inner);
+        assert_eq!(ok([5, 0, 5], Corner::NE), Err("Select a room cell"));
+        assert_eq!(corner_options(&level, Cell([0, 0, 0])), vec![Corner::NW]);
+        assert!(corner_options(&level, Cell([1, 0, 0])).is_empty());
+        // Another room across an edge or only diagonally beyond the corner.
+        e.apply_floor_action(rect(3, -1, 3, -1), FloorAction::Create);
+        e.apply_floor_action(rect(-1, 2, -1, 2), FloorAction::Create);
+        let level = e.snapshot();
+        assert_eq!(
+            corner_allowed(&level, Cell([2, 0, 0]), Corner::NE, 0),
+            inner
+        );
+        assert_eq!(
+            corner_allowed(&level, Cell([0, 0, 1]), Corner::SW, 0),
+            inner
+        );
+        assert_eq!(
+            corner_allowed(&level, Cell([2, 0, 1]), Corner::SE, 0),
+            Ok(())
+        );
+        // Stair cells and landings stay uncut.
+        let mut e = editor();
+        e.apply_floor_action(rect(0, 0, 0, 2), FloorAction::Create);
+        assert!(e.apply_floor_action(cell_selection(Cell([0, 0, 1])), FloorAction::Stairs));
+        let level = e.snapshot();
+        for cell in [Cell([0, 0, 1]), Cell([0, 0, 2]), Cell([0, 4, 0])] {
+            assert_eq!(
+                corner_allowed(&level, cell, Corner::SE, 0),
+                Err("Keep stairs and landings uncut"),
+                "{cell:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blend_corners_fit_anywhere_and_drop_when_repainted_with_an_open_style() {
+        let mut e = editor();
+        e.apply_floor_action(rect(0, 0, 2, 2), FloorAction::Create);
+        let middle = Cell([1, 0, 1]);
+        let walls = e.wall_edges();
+        assert!(e.set_corner(middle, Some(Corner::NE)).is_err());
+        assert!(e.paint_floor(cell_selection(middle), 1));
+        assert_eq!(e.set_corner(middle, Some(Corner::NE)), Ok(true));
+        assert_eq!(e.set_corner(middle, Some(Corner::NE)), Ok(false));
+        assert_eq!(e.wall_edges(), walls);
+        assert_eq!(corner_options(&e.snapshot(), middle).len(), 4);
+        // Repainting as Stone would make it an open cut in the room interior.
+        assert!(e.paint_floor(cell_selection(middle), 0));
+        assert!(!e.floors.contains_key(&middle));
+        // An outer corner survives the repaint, as a cut.
+        let outer = Cell([2, 0, 0]);
+        assert!(e.paint_floor(cell_selection(outer), 1));
+        assert_eq!(e.set_corner(outer, Some(Corner::NE)), Ok(true));
+        assert!(e.paint_floor(cell_selection(outer), 0));
+        assert_eq!(
+            e.floors.get(&outer),
+            Some(&Patch {
+                style: 0,
+                corner: Some(Corner::NE)
+            })
+        );
+        assert_eq!(e.wall_edges().len(), walls.len() - 2);
+    }
+
+    #[test]
+    fn growing_the_room_beside_a_cut_drops_it() {
+        let mut e = editor();
+        e.apply_floor_action(rect(0, 0, 1, 1), FloorAction::Create);
+        let cell = Cell([1, 0, 0]);
+        assert_eq!(e.set_corner(cell, Some(Corner::NE)), Ok(true));
+        let undo = e.undo.len();
+        assert!(e.apply_floor_action(rect(2, -1, 2, -1), FloorAction::Create));
+        assert_eq!(e.undo.len(), undo + 1);
+        assert_eq!(corner_of(&e.floors, cell), None);
+        assert!(e.floors.is_empty());
+        e.restore(e.undo.last().unwrap().clone());
+        assert_eq!(corner_of(&e.floors, cell), Some(Corner::NE));
+    }
+
+    #[test]
+    fn corner_pieces_turn_to_their_corner_and_fill_the_other_quarters() {
+        let tile = pack::get().grid.tile;
+        let cell = Cell([0, 0, 0]);
+        for (style, piece, expected) in [
+            (
+                0,
+                "floor_tile_small_corner",
+                [
+                    (Corner::NE, 2),
+                    (Corner::SE, 1),
+                    (Corner::SW, 0),
+                    (Corner::NW, 3),
+                ],
+            ),
+            (
+                1,
+                "floor_dirt_small_corner",
+                [
+                    (Corner::NE, 0),
+                    (Corner::SE, 3),
+                    (Corner::SW, 2),
+                    (Corner::NW, 1),
+                ],
+            ),
+        ] {
+            let FloorRecipe::Mixed {
+                small,
+                small_fallback,
+                ..
+            } = &styles()[style].recipe
+            else {
+                panic!("expected a Mixed recipe");
+            };
+            for (corner, rotation) in expected {
+                let mut e = editor();
+                e.apply_floor_action(cell_selection(cell), FloorAction::Create);
+                e.paint_floor(cell_selection(cell), style);
+                assert_eq!(e.set_corner(cell, Some(corner)), Ok(true));
+                let objects = floor_objects(&e.snapshot());
+                assert_eq!(objects.len(), 4, "{objects:?}");
+                let (sx, sz) = corner.sign();
+                let quarter = cell.center() + Vec3::new(sx, 0., sz) * tile / 4.;
+                for p in &objects {
+                    let at = Vec3::from_array(p.position);
+                    let offset = (at - cell.center()).abs();
+                    assert!(offset.distance(Vec3::new(1., 0., 1.) * tile / 4.) < 1e-5);
+                    if at.distance(quarter) < 1e-5 {
+                        assert_eq!((p.asset.as_str(), p.rotation), (piece, rotation));
+                    } else {
+                        assert!(
+                            small.contains(&p.asset) || small_fallback.as_ref() == Some(&p.asset),
+                            "{}",
+                            p.asset
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grate_corners_use_quarter_tiles_and_never_join_a_block() {
+        let mut e = editor();
+        e.apply_floor_action(rect(0, 0, 1, 1), FloorAction::Create);
+        e.paint_floor(rect(0, 0, 1, 1), 4);
+        assert_eq!(e.set_corner(Cell([0, 0, 0]), Some(Corner::NW)), Ok(true));
+        let objects = floor_objects(&e.snapshot());
+        let count = |asset: &str| objects.iter().filter(|p| p.asset == asset).count();
+        assert_eq!(count("floor_tile_small"), 3);
+        assert_eq!(count("floor_tile_small_corner"), 1);
+        assert_eq!(count("floor_tile_big_grate"), 3);
+        assert_eq!(count("floor_tile_extralarge_grates"), 0);
+        assert_eq!(objects.len(), 7);
+    }
+
+    #[test]
+    fn a_corner_changes_only_its_own_cell() {
+        let mut e = editor();
+        e.apply_floor_action(rect(0, 0, 3, 3), FloorAction::Create);
+        let before = e.snapshot();
+        let cell = Cell([3, 0, 0]);
+        assert_eq!(e.set_corner(cell, Some(Corner::NE)), Ok(true));
+        let after = e.snapshot();
+        for other in rooms::rectangle(Cell([0, 0, 0]), Cell([3, 0, 3])).unwrap() {
+            if other != cell {
+                assert_eq!(
+                    floor_in(&before, other),
+                    floor_in(&after, other),
+                    "{other:?}"
+                );
+            }
+        }
+        assert_ne!(floor_in(&before, cell), floor_in(&after, cell));
+    }
+
+    #[test]
+    fn packs_without_corner_pieces_ignore_corners() {
+        let tiny = Pack::load(
+            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("src/testdata/tiny_pack.ron"),
+        )
+        .unwrap();
+        assert!(tiny.floors.styles.iter().all(|s| s.corner.is_none()));
+        let mut e = editor();
+        e.apply_floor_action(rect(0, 0, 1, 1), FloorAction::Create);
+        let plain = placements_with(&tiny, &e.snapshot());
+        e.floors.insert(
+            Cell([0, 0, 0]),
+            Patch {
+                style: 0,
+                corner: Some(Corner::NW),
+            },
+        );
+        assert!(open_edges_with(&tiny, &e.floors).is_empty());
+        assert_eq!(placements_with(&tiny, &e.snapshot()), plain);
+    }
+
+    #[test]
+    fn cut_overlap_follows_the_missing_triangle() {
+        let mut floors = Overrides::new();
+        let cell = Cell([0, 0, 0]);
+        floors.insert(
+            cell,
+            Patch {
+                style: 0,
+                corner: Some(Corner::NE),
+            },
+        );
+        // The NE vertex is at (2, -2); the hypotenuse runs from (0, -2) to (2, 0).
+        let at = |x: f32, z: f32, half: f32| {
+            cut_overlaps(
+                &floors,
+                Vec3::new(x - half, 0., z - half),
+                Vec3::new(x + half, 1., z + half),
+                0.,
+            )
+        };
+        assert!(at(1.5, -1.5, 0.1));
+        assert!(!at(-1., 1., 0.4));
+        assert!(!at(0.5, -0.5, 0.2));
+        assert!(at(0.9, -0.9, 0.2));
+        // Outside the cell beyond the corner is not the triangle.
+        assert!(!at(2.5, -2.5, 0.2));
+        // Another storey is unaffected.
+        assert!(!cut_overlaps(
+            &floors,
+            Vec3::new(1., 4., -2.),
+            Vec3::new(2., 5., -1.),
+            4.
+        ));
     }
 
     #[test]

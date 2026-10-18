@@ -48,6 +48,46 @@ supporting floor, changing it to an unsafe floor type, or adding stairs removes
 affected props; undo restores them. Props appear on their own dungeon floor and
 use their model geometry for playtest collision. Edits remain in memory.
 
+## Stairs
+
+Select one room tile and choose **Turn into stairs**; the tile becomes the
+stair's high end, and the landings it needs are created. With stairs selected,
+the inspector offers rotation and a **STAIR TYPE** list of the pack's stair
+styles (with the bundled pack: narrow, stone, wide, long, wooden and walled).
+Click a type, or press **T / Shift+T** to cycle to the next or previous type
+that fits. Long styles also cover the tile behind the base, which must be floor
+of the same room; wide styles need room floor on both sides and keep props and
+walls clear of it. Types that do not fit are greyed out, and props in the way
+are removed (undo restores them).
+
+## Cut corners
+
+Select one room tile and choose **Cut corner [X]** in the floor inspector, or
+press **X** (**Shift+X** goes backwards), to cycle the tile through no corner,
+NE, SE, SW and NW (north is -Z, east is +X), skipping corners it cannot have.
+The inspector shows the current corner, and a selected tile draws its diagonal.
+Each step is one undo step.
+
+The tile is then laid as four quarter pieces, with the pack's corner piece
+turned toward the chosen corner. A floor style whose corner piece is a cut (in
+the bundled pack: Stone, Wood, Dark wood, Grate, Open grate and Spikes) removes
+the corner's triangle, as in the pack's sample scenes:
+
+- Only an outer room corner can be cut: the cells across both edges at that
+  corner and the cell diagonally beyond it must not be room floor, and stair
+  cells and landings stay uncut. Growing a room beside a cut removes the cut.
+- The two full wall edges meeting at the cut are left open, with no wall
+  sections, junctions or collision, so that side of the room is open. Wall
+  styles and wall-mounted props on those edges are removed; undo restores them.
+- The missing triangle has no floor: the playtest character falls through it,
+  and props cannot stand over it.
+
+The bundled Dirt style's corner piece is a dirt-to-stone transition rather than
+a cut: it gives the dirt a diagonal edge with a stone triangle in the corner,
+keeps the floor, walls and collision, and fits any dirt tile. Painting a tile
+keeps its corner when the new style allows it there; otherwise the corner is
+removed.
+
 ## Remote control and headless mode
 
 The game serves the [Bevy Remote Protocol](https://docs.rs/bevy_remote) (JSON-RPC
@@ -72,7 +112,10 @@ dungeon-cli catalog                       # prop kinds, wall and floor styles, c
 dungeon-cli room create 0 0 5 3           # KayKit cells are 4 m tiles; (x, z) is centred at (4x, 4z)
 dungeon-cli wall 5 1 east Door            # sides: 0/north = -Z, 1/east = +X, 2/south = +Z, 3/west = -X
 dungeon-cli floor Dirt 0 0 2 3
+dungeon-cli corner 4 0 ne                 # cut a corner: ne/se/sw/nw, none clears, omit to cycle (--left backwards)
 dungeon-cli stairs add 4 3 --rotation 1
+dungeon-cli stairs style 4 3 Wide         # restyle: Narrow, Stone, Wide, Long, Wood, Walled
+dungeon-cli stairs add 6 1 --style Long   # a two-cell stair; (6, 1) is its high end
 dungeon-cli prop place chest 8.5 2.2 --rotation 2
 dungeon-cli prop place plate 8.5 2.2 --on 0  # stand on prop 0 (the chest)
 dungeon-cli prop mount banner_red 5 1 east    # hang on the wall beside a cell
@@ -86,6 +129,12 @@ dungeon-cli screenshot shots/editor.png   # waits for models to load, then captu
 dungeon-cli state --section editor        # full level as JSON (rooms, walls, stairs, floors, props)
 dungeon-cli undo 2
 ```
+
+Exported levels list a cut corner as an optional `"corner": "ne"` on the
+cell's `floors` entry (absent when the cell has none); levels saved before
+corners import unchanged. `editor.floor.corner` takes `cell`, an optional
+`corner` (`ne`, `se`, `sw`, `nw`, `none` or 0-3) and `direction: left`, and
+replies with the cell's `corner`, whether it is `open` and the allowed `options`.
 
 Names are matched by exact id first, then by id ignoring case and punctuation
 (`door_scaffold` finds `DoorScaffold`), then by label or model/asset name, so an
@@ -155,15 +204,73 @@ field. Paths in the manifest are relative to the manifest file.
   cell's y (props rest on it).
 - `walls`: section `height`, the mouse-pick, prop-clearance and highlight depths,
   the `junctions` table and the wall `styles`.
-- `stairs`: the one-cell stair `asset`, the `under_floor` model laid beneath it,
-  `ascent_offset` from the base cell centre to the model origin,
-  `pick_half_height`, and an optional collision `ramp`. Without a ramp the stair
-  collides with its mesh.
+- `stairs`: the `under_floor` model laid beneath every cell a stair covers, and
+  the stair `styles` in editor order (the first is the default). Each style has
+  an `id`, a `label` and its model `asset`, whose high end is at local Z=0 and
+  low end at Z=`run`, centred on X. Optional fields:
+  - `length`: cells covered along the ascent (default 1). The base cell is the
+    high one; the others lie behind it, and the lower landing behind those.
+  - `width`: model width across the ascent (default `tile`).
+  - `run`: model length (default `length * tile`; more than `(length - 1) *
+    tile` and at most `length * tile`).
+  - `ascent_offset`: model origin's distance from the base cell centre toward
+    the ascent (default half a tile).
+  - `clear_sides`: required when the model overhangs its cells by more than
+    `walls.pick_half_depth`. The cells beside it must then be floor of the same
+    room, props stay off them and no wall stands across the stair's top. One
+    storey up, the cells beside the opening join the stairwell: they get no
+    floor and stay clear of props, spawn points, cut corners and other stairs
+    (the protocol's `reserved_cells` lists them with the `required_cells`). A
+    model that overhangs by less but rises above the upper floor (twice
+    `pick_half_height` over `floor_step`) instead keeps walls on both sides of
+    its opening, which hide the overhang.
+  - `ramp`: a smooth collision slope with a tread and side rails; `rail_height`
+    makes the rails flat-topped walls (walled stairs). Without a ramp the stair
+    collides with its mesh, which the playtest character cannot climb.
+
+  `pick_half_height` (half the model's height) is required. The older one-stair
+  form (`asset`, `ascent_offset`, `pick_half_height` and `ramp` directly in
+  `stairs`) is still accepted as a single style with the id `Stairs`.
 - `doors`: `leaf_suffix` (nodes whose name ends with it swing open),
   `open_quarter_turns` (-3..=3; negative is clockwise from above) and the player
   `clearance` that keeps a door from closing on someone.
-- `floors.styles`: floor materials, each with a `label`, `safe_spawn` and a recipe.
+- `floors.styles`: floor materials, each with a `label`, `safe_spawn`, a recipe
+  and an optional `corner`:
+  - `asset`: the quarter-cell (`tile / 2` square) piece for a cut corner.
+  - `cuts`: the corner of the unrotated model (`NE`, `SE`, `SW` or `NW`) that
+    is cut away, or that shows the other material.
+  - `open` (default true): the cut triangle has no floor, and the two walls at
+    the corner are left open. `false` makes the piece a material transition
+    that keeps the floor and walls.
+  - `quarters`: the quarter-cell model for the cell's other three quarters,
+    required unless the recipe is `Mixed` and subdivides cells 2x2 (its small
+    pieces are used).
+
+  A style without `corner` cannot have corners.
 - `props`: free-positioned props in gallery order.
+- `lighting`: scene lighting and camera response. Every field is optional. A
+  missing field takes the editor's plain look: background `(0.035, 0.045,
+  0.065)`, white ambient at 400, a white shadow-casting sun of 8000 lux from
+  `(10, 20, 8)`, no fill, `TonyMcMapface`, exposure 9.7 and no bloom (a `bloom`
+  given without some fields uses intensity 0.2, threshold 1.8 and softness
+  0.3). The bundled pack.ron sets its own look, tuned against its sample renders.
+  - `background`: clear colour behind the level, sRGB 0..=1. It passes through
+    the tonemapper, so dark values come out a little darker and more saturated.
+  - `ambient`: `color` (linear RGB) and `brightness` (cd/m²) of the light that
+    reaches every surface, which sets how dark shadows get.
+  - `sun`: the main directional light: `color` (linear RGB), `illuminance`
+    (lux), `direction` (from the scene toward the light, any length) and
+    `shadows`.
+  - `fill`: an optional second directional light with the same fields. It never
+    casts shadows, so it softens the sun's.
+  - `tonemapping`: a Bevy tonemapper name: `None`, `Linear`, `Reinhard`,
+    `ReinhardLuminance`, `AcesFitted`, `AgX`, `SomewhatBoringDisplayTransform`,
+    `TonyMcMapface`, `BlenderFilmic` or `KhronosPbrNeutral`.
+  - `exposure_ev100`: camera exposure; higher is darker (Blender's is 9.7).
+  - `bloom`: optional glow with `intensity`, `threshold` and
+    `threshold_softness`. Only pixels brighter than `threshold` (scene units
+    after exposure; sunlit floor is about 1) glow, which keeps it to flames lit
+    by their prop light. Bloom switches the camera to HDR rendering.
 
 Junction models stand on grid vertices where plain wall edges meet, chosen by arm
 count: `end`, `straight`, `corner`, `tee` and `cross`. `base_mask` lists the
@@ -193,8 +300,16 @@ its mask matches the vertex. Validation requires one bit for `end`, `0b0101` or
   against the wall face). The model's +Z must face into the room; the editor
   turns it to match the wall.
 - **Light-emitting prop**: add `light: Some((color: (1.0, 0.6, 0.25), intensity:
-  60000.0, range: 14.0, offset: (0.0, 0.7, 0.4)))` to a prop entry for a point
-  light in the model's local space (linear RGB, lumens, world units).
+  150000.0, range: 10.0, offset: (0.0, 0.45, 0.8)))` to a prop entry for a point
+  light in the model's local space (linear RGB, lumens, world units). Put it
+  just in front of or above the flame: the pack's flames are not emissive, so
+  they glow (and bloom) only where their own light hits them.
+- **Lighting**: tweak `lighting` in pack.ron and restart the game; no rebuild is
+  needed. `dungeon-cli view set --position ... --look-at ...` and `dungeon-cli
+  screenshot --clean` make repeatable comparison shots.
+- **Stair style**: append `(id: "Spiral", label: "Spiral stairs", asset:
+  "stairs_spiral", pick_half_height: 2.5, ramp: Some(...))` to `stairs.styles`,
+  with `length`, `width` and `run` when the model is not one tile square.
 - **Floor style**: append `(label: "Moss", safe_spawn: true, recipe: ...)` to
   `floors.styles`, using one of the recipes below. The first style is the default
   for unpainted cells.
@@ -206,9 +321,15 @@ its mask matches the vertex. Validation requires one bit for `end`, `0b0101` or
   - `Block(block, cells, single)`: one `cells`x`cells` model where a square of
     same-style cells fits, otherwise a tile-sized `single`.
 
-The id, label and index of every prop, wall style and floor style form the
-remote protocol and the saved level format. Prop and wall style ids (and floor
-style labels) must stay distinct when case and punctuation are ignored;
+  Add `corner: Some((asset: "floor_moss_corner", cuts: SW))` to allow cut
+  corners, with `quarters: Some("floor_moss_small")` when the recipe has no
+  2x2 small pieces, or `open: false` for a transition piece.
+
+The id, label and index of every prop, wall style, stair style and floor style
+form the remote protocol and the saved level format; stairs are saved with their
+style id, and a level saved without one uses the first style. Prop, wall style
+and stair style ids (and floor style labels) must stay distinct when case and
+punctuation are ignored;
 validation rejects `"Door"` next to `"door"`. **Lists are append-only**: never
 reorder or remove entries, or existing levels will change meaning.
 
@@ -218,7 +339,14 @@ reorder or remove entries, or existing levels will change meaning.
 - Junction walls are vertex-centred, with arms spanning half an edge.
 - Wall sections span a full edge and are modelled along X; the editor turns
   them for Z edges.
-- Stairs occupy one cell and rise one `floor_step`.
+- Stairs rise one `floor_step` and cover their style's `length` cells along the
+  ascent; the opening in the floor above is one cell, over the base.
+- Corner pieces are `tile / 2` quarters, and a cell has at most one corner. An
+  open cut needs an outer room corner, removes the right triangle with legs of
+  half a tile, and opens both full wall edges at that corner.
+- Sun shadow maps (4096 texels, four cascades out to 250 units) and the prop
+  gallery thumbnails' own point light and ambient level. Thumbnails share the
+  manifest's tonemapping and exposure, and their lights scale with the exposure.
 - Editor overlays, camera, UI and the playtest character.
 
 ### Checking a pack
@@ -229,6 +357,7 @@ DUNGEON_PACK=path/to/pack.ron cargo test -p game external_pack_check
 
 This loads the pack, checks that every referenced model exists, and compares
 the manifest's numbers with the model bounds: the stair under-floor against
-`tile` and `floor_surface`, the straight junction against `walls.height`, the
-stair against `tile`, `pick_half_height` and `ramp`. It also checks that every
+`tile` and `floor_surface`, the straight junction against `walls.height`, and
+every stair style's model against its `run`, `width`, `pick_half_height` and
+`ramp`, and every floor corner piece against `tile / 2`. It also checks that every
 prop has a readable model. Without `DUNGEON_PACK`, the test does nothing.
