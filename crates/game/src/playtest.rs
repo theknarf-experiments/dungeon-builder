@@ -107,6 +107,9 @@ fn control_mode(
     mut engine: NonSendMut<PhysicsEngine>,
 ) {
     let (window, cursor) = &mut *window;
+    if !play.active && keys.pressed(KeyCode::Tab) {
+        return;
+    }
     let clicked_button = !play.active
         && mouse.just_pressed(MouseButton::Left)
         && window
@@ -259,7 +262,10 @@ fn step_player(
     }
 }
 
-fn camera_follow(play: Res<Playtest>, mut camera: Single<&mut Transform, With<Camera3d>>) {
+fn camera_follow(
+    play: Res<Playtest>,
+    mut camera: Single<&mut Transform, With<crate::EditorCamera>>,
+) {
     if play.active {
         **camera = Transform::from_translation(play.character.feet + Vec3::Y * EYE_HEIGHT)
             .with_rotation(Quat::from_euler(EulerRot::YXZ, play.yaw, play.pitch, 0.));
@@ -356,6 +362,8 @@ mod tests {
         app.insert_resource(editor)
             .init_resource::<View>()
             .init_resource::<RoomTool>();
+        app.init_asset::<WorldAsset>();
+        app.init_resource::<Assets<Image>>();
         app.init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<StandardMaterial>>();
         app.init_resource::<ButtonInput<KeyCode>>()
@@ -386,6 +394,7 @@ mod tests {
                 crate::update_floor_inspector,
                 crate::floor_picker::update,
                 crate::prop_picker::update,
+                crate::prop_picker::model_layers,
                 crate::props::preview,
             )
                 .chain(),
@@ -408,7 +417,7 @@ mod tests {
         let before_props = app.world().resource::<Editor>().snapshot();
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyP);
+            .press(KeyCode::Tab);
         app.update();
         assert!(app.world().resource::<RoomTool>().props_open);
         assert!(app.world().resource::<RoomTool>().selected_floor.is_none());
@@ -417,15 +426,28 @@ mod tests {
             .query_filtered::<&Node, With<crate::prop_picker::Panel>>();
         assert_eq!(panel.single(app.world()).unwrap().display, Display::Flex);
         assert_eq!(app.world().resource::<Editor>().snapshot(), before_props);
+        let mut thumbnail_cameras = app
+            .world_mut()
+            .query_filtered::<&Camera, With<crate::prop_picker::ThumbnailCamera>>();
+        assert_eq!(
+            thumbnail_cameras.iter(app.world()).count(),
+            crate::props::TYPES.len()
+        );
+        assert!(thumbnail_cameras.iter(app.world()).all(|c| c.is_active));
+        let point = crate::prop_picker::card_rect(2, Vec2::new(1280., 720.)).center();
+        crate::prop_picker::choose(
+            &mut app.world_mut().resource_mut::<RoomTool>(),
+            point,
+            Vec2::new(1280., 720.),
+        );
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .reset_all();
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyP);
         app.update();
         assert!(!app.world().resource::<RoomTool>().props_open);
         assert_eq!(panel.single(app.world()).unwrap().display, Display::None);
+        assert_eq!(app.world().resource::<RoomTool>().placing_prop, Some(2));
+        assert!(thumbnail_cameras.iter(app.world()).all(|c| !c.is_active));
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .reset_all();

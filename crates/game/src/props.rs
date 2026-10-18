@@ -2,7 +2,6 @@
 use crate::*;
 use std::sync::OnceLock;
 
-pub const PAGE_SIZE: usize = 6;
 pub const TYPES: &[(&str, &str)] = &[
     ("chest", "Chest"),
     ("chest_gold", "Gold chest"),
@@ -37,7 +36,7 @@ fn model_bounds(kind: usize) -> Option<Bounds> {
         .copied()
 }
 impl Prop {
-    fn placement(&self) -> Option<Placement> {
+    pub(crate) fn placement(&self) -> Option<Placement> {
         let (min, max) = model_bounds(self.kind)?;
         let center = (min + max) * 0.5;
         let rotation = Quat::from_rotation_y(self.rotation as f32 * std::f32::consts::FRAC_PI_2);
@@ -216,10 +215,11 @@ pub fn preview(
     play: Res<playtest::Playtest>,
     mut previews: Query<(Entity, &Preview, &mut Transform, &mut Visibility)>,
 ) {
-    let candidate = tool
-        .prop_preview
-        .as_ref()
-        .filter(|p| !play.active && validate(&editor.snapshot(), p, tool.moving_prop).is_ok());
+    let candidate = tool.prop_preview.as_ref().filter(|p| {
+        !play.active
+            && !tool.props_open
+            && validate(&editor.snapshot(), p, tool.moving_prop).is_ok()
+    });
     let mut found = false;
     for (entity, kind, mut transform, mut visible) in &mut previews {
         if let Some(prop) = candidate.filter(|p| p.kind == kind.0) {
@@ -407,25 +407,22 @@ mod tests {
     fn picker_arms_free_placement_and_selected_prop_controls_preserve_rooms() {
         let mut e = editor();
         let mut tool = RoomTool::default();
-        tool.toggle_props();
-        assert!(tool.props_open);
-        assert!(tool.selected_floor.is_none());
-        let y = INSPECTOR_TOP + 16.;
-        let width = 1440.;
-        prop_picker::click(&mut e, &mut tool, Vec2::new(width - 50., y + 70.), width);
+        let size = Vec2::new(1440., 960.);
+        prop_picker::choose(&mut tool, prop_picker::card_rect(0, size).center(), size);
         assert_eq!(tool.placing_prop, Some(0));
+        assert!(tool.selected_floor.is_none());
         e.place_prop(prop(0, 0.37, -0.29), None);
         tool.placing_prop = None;
         tool.selected_prop = Some(0);
-        prop_picker::click(&mut e, &mut tool, Vec2::new(width - 220., y + 250.), width);
+        prop_picker::selected_click(&mut e, &mut tool, Vec2::new(size.x - 220., 68.), size.x);
         assert_eq!(tool.moving_prop, Some(0));
         tool.cancel_props();
         tool.selected_prop = Some(0);
-        assert!(prop_picker::click(
+        assert!(prop_picker::selected_click(
             &mut e,
             &mut tool,
-            Vec2::new(width - 50., y + 280.),
-            width
+            Vec2::new(size.x - 50., 108.),
+            size.x
         ));
         assert!(e.props.is_empty());
         assert_eq!(e.rooms.len(), 9);

@@ -20,12 +20,14 @@ Commit `Cargo.lock` to keep dependency resolution reproducible.
 
 ## Placing props
 
-Press **P** to open the dedicated **Props** menu and choose a chest, barrel, stacked
-crates, chair, table, bed, or pillar. Move the preview to the desired position and
-click to place. Placement follows the cursor freely, with no grid snapping or
+Hold **Tab** to open the full-screen **Props** gallery. Each card shows a rendered
+model and its name. Click a chest, barrel, stacked crates, chair, table, bed, or
+pillar, then release **Tab**. Move the preview to the desired position and click
+to place. Placement follows the cursor freely, with no grid snapping or
 one-prop-per-cell limit. Continue clicking to place more of the same prop.
 **R / Shift+R** rotates it by 90 degrees. A green outline marks a valid placement;
-a red outline marks a blocked one. **P** toggles the menu; **Right-click / Escape** cancels placement and closes it.
+a red outline marks a blocked one. The gallery stays visible only while **Tab**
+is held; level edits and camera movement are suspended while it is open. **Right-click / Escape** cancels placement.
 
 Click an existing prop to select it. Use **Move**, then click its new position;
 **Rotate** or **R / Shift+R** changes its orientation. **Remove prop**, **Backspace**,

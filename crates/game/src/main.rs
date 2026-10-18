@@ -85,6 +85,7 @@ fn main() {
                 update_floor_inspector,
                 floor_picker::update,
                 prop_picker::update,
+                prop_picker::model_layers,
                 props::preview,
             )
                 .chain(),
@@ -372,7 +373,6 @@ struct RoomTool {
     hovered_wall: Option<Edge>,
     wall_page: usize,
     props_open: bool,
-    prop_page: usize,
     selected_prop: Option<usize>,
     placing_prop: Option<usize>,
     moving_prop: Option<usize>,
@@ -382,13 +382,6 @@ struct RoomTool {
     selected_floor: Option<FloorSelection>,
 }
 impl RoomTool {
-    fn toggle_props(&mut self) {
-        self.props_open = !self.props_open;
-        self.selected_floor = None;
-        self.selected_wall = None;
-        self.drag = None;
-        self.cancel_props();
-    }
     fn cancel_props(&mut self) {
         self.selected_prop = None;
         self.placing_prop = None;
@@ -587,6 +580,8 @@ fn label(text: &str, size: f32) -> (Text, TextFont, TextColor) {
 
 fn setup(mut commands: Commands) {
     commands.spawn((
+        EditorCamera,
+        bevy::ui::IsDefaultUiCamera,
         Camera3d::default(),
         Transform::from_xyz(24., 30., 24.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
@@ -598,7 +593,7 @@ fn setup(mut commands: Commands) {
         },
         Transform::from_xyz(10., 20., 8.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    commands.spawn((EditorHelp,label("P props menu  /  Drag to select floor  /  Click wall to select  /  Right-click deselect\n1-9 / 0 switch floor  /  R rotate stairs / prop\n[ ] previous / next floor  /  Shift+[ ] fine height\nH show all floors  /  Esc deselect / cancel  /  Delete restore plain wall\nWASD pan  /  Q E orbit  /  wheel zoom  /  Home reset\nCtrl/Cmd+Z undo", 16.), Node { position_type: PositionType::Absolute, left: px(18.), bottom: px(20.), ..default() }));
+    commands.spawn((EditorHelp,label("Hold Tab for props  /  Drag to select floor  /  Click wall to select  /  Right-click deselect\n1-9 / 0 switch floor  /  R rotate stairs / prop\n[ ] previous / next floor  /  Shift+[ ] fine height\nH show all floors  /  Esc deselect / cancel  /  Delete restore plain wall\nWASD pan  /  Q E orbit  /  wheel zoom  /  Home reset\nCtrl/Cmd+Z undo", 16.), Node { position_type: PositionType::Absolute, left: px(18.), bottom: px(20.), ..default() }));
     commands.spawn((
         InspectorPart,
         Node {
@@ -731,6 +726,9 @@ fn setup(mut commands: Commands) {
     }
 }
 
+#[derive(Component)]
+struct EditorCamera;
+
 fn navigate(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
@@ -738,9 +736,10 @@ fn navigate(
     mut view: ResMut<View>,
     editor: Res<Editor>,
     play: Res<playtest::Playtest>,
-    mut camera: Single<&mut Transform, With<Camera3d>>,
+    mut camera: Single<&mut Transform, With<EditorCamera>>,
 ) {
-    if play.active {
+    if play.active || keys.pressed(KeyCode::Tab) {
+        wheel.clear();
         return;
     }
     let dt = time.delta_secs();
@@ -800,7 +799,7 @@ fn edit(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     window: Single<&Window>,
-    camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
+    camera: Single<(&Camera, &GlobalTransform), With<EditorCamera>>,
     placed: Query<Entity, With<Placed>>,
     mut editor: ResMut<Editor>,
     mut room_tool: ResMut<RoomTool>,
@@ -810,13 +809,25 @@ fn edit(
         return;
     }
     room_tool.prop_preview = None;
+    room_tool.props_open = keys.pressed(KeyCode::Tab) && window.focused;
+    if room_tool.props_open {
+        room_tool.drag = None;
+        room_tool.hovered_wall = None;
+        if mouse.just_pressed(MouseButton::Left)
+            && let Some(cursor) = window.cursor_position()
+        {
+            prop_picker::choose(
+                &mut room_tool,
+                cursor,
+                Vec2::new(window.width(), window.height()),
+            );
+        }
+        return;
+    }
     let ctrl = keys.pressed(KeyCode::ControlLeft)
         || keys.pressed(KeyCode::ControlRight)
         || keys.pressed(KeyCode::SuperLeft)
         || keys.pressed(KeyCode::SuperRight);
-    if !ctrl && keys.just_pressed(KeyCode::KeyP) {
-        room_tool.toggle_props();
-    }
     if !ctrl && let Some(height) = number_floor(&keys) {
         editor.height = height;
         room_tool.drag = None;
@@ -919,12 +930,17 @@ fn edit(
         .cursor_position()
         .filter(|cursor| cursor.x < window.width() - 200. || cursor.y < window.height() - 52.)
     {
-        if room_tool.props_open
+        if room_tool.selected_prop.is_some()
             && cursor.x >= window.width() - INSPECTOR_WIDTH
-            && cursor.y < INSPECTOR_TOP + prop_picker::HEIGHT
+            && cursor.y < prop_picker::SELECTED_HEIGHT
         {
             if mouse.just_pressed(MouseButton::Left) {
-                rebuild |= prop_picker::click(&mut editor, &mut room_tool, cursor, window.width());
+                rebuild |= prop_picker::selected_click(
+                    &mut editor,
+                    &mut room_tool,
+                    cursor,
+                    window.width(),
+                );
             }
         } else if room_tool.selected_floor.is_some()
             && cursor.x >= window.width() - INSPECTOR_WIDTH
@@ -996,7 +1012,6 @@ fn edit(
                 && let Some(index) = props::pick(&editor, ray.origin, ray.direction.as_vec3())
             {
                 room_tool.selected_prop = Some(index);
-                room_tool.props_open = true;
                 room_tool.selected_wall = None;
                 room_tool.selected_floor = None;
                 room_tool.drag = None;
