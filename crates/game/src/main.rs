@@ -485,7 +485,6 @@ fn number_floor(keys: &ButtonInput<KeyCode>) -> Option<i32> {
         KeyCode::Digit7,
         KeyCode::Digit8,
         KeyCode::Digit9,
-        KeyCode::Digit0,
     ]
     .iter()
     .position(|key| keys.just_pressed(*key))
@@ -593,7 +592,7 @@ fn setup(mut commands: Commands) {
         },
         Transform::from_xyz(10., 20., 8.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    commands.spawn((EditorHelp,label("Hold Tab for props  /  Drag to select floor  /  Click wall to select  /  Right-click deselect\n1-9 / 0 switch floor  /  R rotate stairs / prop\n[ ] previous / next floor  /  Shift+[ ] fine height\nH show all floors  /  Esc deselect / cancel  /  Delete restore plain wall\nWASD pan  /  Q E orbit  /  wheel zoom  /  Home reset\nCtrl/Cmd+Z undo", 16.), Node { position_type: PositionType::Absolute, left: px(18.), bottom: px(20.), ..default() }));
+    commands.spawn((EditorHelp,label("Hold Tab for props  /  Drag to select floor  /  Click wall to select  /  Right-click deselect\n1-9 switch floor\nH show all floors  /  Esc deselect / cancel  /  Delete restore plain wall\nWASD pan  /  Q E orbit  /  wheel zoom  /  Home reset\nCtrl/Cmd+Z undo", 16.), Node { position_type: PositionType::Absolute, left: px(18.), bottom: px(20.), ..default() }));
     commands.spawn((
         InspectorPart,
         Node {
@@ -770,7 +769,7 @@ fn navigate(
         view.target += direction * dt * 18.;
     }
     for event in wheel.read() {
-        view.distance = (view.distance - event.y * 2.).clamp(8., 150.);
+        view.distance = (view.distance - event.y * 0.5).clamp(8., 150.);
     }
     view.target.y = editor.height as f32;
     let offset = Vec3::new(view.yaw.sin() * 0.75, 0.8, view.yaw.cos() * 0.75) * view.distance;
@@ -847,25 +846,6 @@ fn edit(
         room_tool.selected_floor = None;
         room_tool.cancel_props();
         room_tool.props_open = false;
-    }
-    let elevation_step = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-        1
-    } else {
-        4
-    };
-    if keys.just_pressed(KeyCode::BracketLeft) {
-        editor.height = (editor.height - elevation_step).max(-200);
-        room_tool.drag = None;
-        room_tool.selected_wall = None;
-        room_tool.selected_floor = None;
-        room_tool.cancel_props();
-    }
-    if keys.just_pressed(KeyCode::BracketRight) {
-        editor.height = (editor.height + elevation_step).min(200);
-        room_tool.drag = None;
-        room_tool.selected_wall = None;
-        room_tool.selected_floor = None;
-        room_tool.cancel_props();
     }
     let mut rebuild = false;
     if ctrl
@@ -1449,17 +1429,19 @@ mod tests {
     }
 
     #[test]
-    fn number_keys_select_floors_from_ground_to_tenth() {
+    fn number_keys_select_only_floors_one_to_nine() {
         for (key, height) in [
             (KeyCode::Digit1, 0),
             (KeyCode::Digit2, 4),
             (KeyCode::Digit9, 32),
-            (KeyCode::Digit0, 36),
         ] {
             let mut keys = ButtonInput::default();
             keys.press(key);
             assert_eq!(number_floor(&keys), Some(height));
         }
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Digit0);
+        assert_eq!(number_floor(&keys), None);
     }
 
     #[test]

@@ -321,7 +321,7 @@ fn update_help(
         button.0 = "Return to editor [Esc]".into();
         crosshair.display = Display::Flex;
     } else {
-        help.0="Drag to select floor / Click wall / Right-click deselect\n1-9 / 0 switch floor / R rotate selected stairs\n[ ] previous / next floor / H show all floors\nWASD pan / Q E orbit / wheel zoom / Ctrl+Z undo\nF5 playtest".into();
+        help.0="Drag to select floor / Click wall / Right-click deselect\n1-9 switch floor\nH show all floors\nWASD pan / Q E orbit / wheel zoom / Ctrl+Z undo".into();
         if !play.notice.is_empty() {
             help.0.push('\n');
             help.0.push_str(&play.notice);

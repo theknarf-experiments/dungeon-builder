@@ -3,6 +3,7 @@ use crate::*;
 use bevy::{
     camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
     render::render_resource::TextureFormat,
+    window::{CursorIcon, SystemCursorIcon},
 };
 #[derive(Component)]
 pub(crate) struct Panel;
@@ -220,10 +221,11 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
 }
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update(
+    mut commands: Commands,
     tool: Res<RoomTool>,
     editor: Res<Editor>,
     play: Res<playtest::Playtest>,
-    window: Single<&Window>,
+    window: Single<(Entity, &Window, Option<&CursorIcon>)>,
     mut panel: Single<&mut Node, (With<Panel>, Without<Card>, Without<SelectedPanel>)>,
     mut selected: Single<&mut Node, (With<SelectedPanel>, Without<Panel>, Without<Card>)>,
     mut cards: Query<
@@ -237,7 +239,22 @@ pub fn update(
         (Without<Card>, Without<Panel>, Without<SelectedPanel>),
     >,
 ) {
+    let (window_entity, window, cursor_icon) = *window;
     let visible = tool.props_open && !play.active;
+    let size = Vec2::new(window.width(), window.height());
+    let hovering = visible
+        && window.focused
+        && window.cursor_position().is_some_and(|position| {
+            (0..props::TYPES.len()).any(|kind| card_rect(kind, size).contains(position))
+        });
+    let pointer = CursorIcon::System(SystemCursorIcon::Pointer);
+    if hovering {
+        if cursor_icon != Some(&pointer) {
+            commands.entity(window_entity).insert(pointer);
+        }
+    } else if cursor_icon == Some(&pointer) {
+        commands.entity(window_entity).remove::<CursorIcon>();
+    }
     panel.display = if visible {
         Display::Flex
     } else {
@@ -264,7 +281,6 @@ pub fn update(
     for mut camera in &mut cameras {
         camera.is_active = visible;
     }
-    let size = Vec2::new(window.width(), window.height());
     for (thumbnail, mut node) in &mut thumbnails {
         let rect = card_rect(thumbnail.0, size);
         let side = (rect.width() - 16.).min(rect.height() - 48.).max(1.);
