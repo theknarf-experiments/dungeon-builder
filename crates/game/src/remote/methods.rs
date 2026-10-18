@@ -709,9 +709,9 @@ fn room_create(
     let (total, occupied) = selection
         .counts(&editor.rooms)
         .ok_or_else(|| rejected("Rectangle is too large or outside level bounds"))?;
-    if occupied > 0 {
+    if occupied == total {
         return Err(rejected(format!(
-            "{occupied} of {total} cells are already room floor; remove them first or choose a clear rectangle"
+            "All {total} cells are already room floor"
         )));
     }
     let mut cells = editor.rooms.clone();
@@ -1945,11 +1945,24 @@ mod tests {
         assert_eq!(created["cells"], 9);
         assert!(world.resource::<Dirty>().0);
         world.resource_mut::<Dirty>().0 = false;
+        // A rectangle that is entirely room floor adds nothing; a partial overlap
+        // extends the room instead (undone right away to keep the counts below).
         let overlap = world
-            .run_system_with(create, Some(json!({ "start": [1, 1], "end": [4, 4] })))
+            .run_system_with(create, Some(json!({ "start": [0, 0], "end": [2, 2] })))
             .unwrap();
         assert_eq!(overlap.unwrap_err().code, super::super::REJECTED);
         assert!(!world.resource::<Dirty>().0);
+        let extended = world
+            .run_system_with(create, Some(json!({ "start": [1, 1], "end": [4, 4] })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(extended["cells"], 16);
+        let e = world.resource::<Editor>();
+        assert_eq!((e.rooms.len(), e.regions.len()), (21, 1));
+        let undo_once = world.register_system(undo);
+        world.run_system_with(undo_once, None).unwrap().unwrap();
+        assert_eq!(world.resource::<Editor>().rooms.len(), 9);
+        world.resource_mut::<Dirty>().0 = false;
         let place = world.register_system(prop_place);
         let placed = world
             .run_system_with(

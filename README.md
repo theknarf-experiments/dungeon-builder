@@ -110,6 +110,7 @@ bundled KayKit pack; `dungeon-cli catalog` lists the loaded pack's names:
 cargo install --path crates/dungeon-cli   # or: alias dungeon-cli='cargo run -q -p dungeon-cli --'
 dungeon-cli catalog                       # prop kinds, wall and floor styles, coordinates
 dungeon-cli room create 0 0 5 3           # KayKit cells are 4 m tiles; (x, z) is centred at (4x, 4z)
+dungeon-cli room create 5 3 5 6           # overlapping one cell extends the room into an L
 dungeon-cli wall 5 1 east Door            # sides: 0/north = -Z, 1/east = +X, 2/south = +Z, 3/west = -X
 dungeon-cli floor Dirt 0 0 2 3
 dungeon-cli corner 4 0 ne                 # cut a corner: ne/se/sw/nw, none clears, omit to cycle (--left backwards)

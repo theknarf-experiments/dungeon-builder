@@ -280,7 +280,7 @@ impl Editor {
         let Some((total, occupied)) = selection.counts(&self.rooms) else {
             return false;
         };
-        if (action == FloorAction::Create && occupied != 0)
+        if (action == FloorAction::Create && occupied == total)
             || (action == FloorAction::Remove && occupied == 0)
             || total == 0
         {
@@ -696,7 +696,9 @@ fn visible_floor_actions(editor: &Editor, selection: FloorSelection) -> Vec<Floo
     FloorAction::ALL
         .into_iter()
         .filter(|action| match action {
-            FloorAction::Create => occupied == 0,
+            // Creating over part of one room extends it (an L-shaped room);
+            // a fully occupied rectangle has nothing to add.
+            FloorAction::Create => occupied < total,
             FloorAction::Remove => occupied > 0,
             FloorAction::Stairs => total == 1 && occupied == 1 && stair.is_none(),
             FloorAction::Spawn => {
@@ -2439,7 +2441,12 @@ mod tests {
             end: Cell([0, 0, 1]),
         };
         assert_eq!(mixed.counts(&editor.rooms), Some((4, 2)));
-        assert!(!editor.apply_floor_action(mixed, FloorAction::Create));
+        // Creating over a partly occupied rectangle extends the room into an L.
+        assert!(editor.apply_floor_action(mixed, FloorAction::Create));
+        assert_eq!(editor.rooms.len(), 6);
+        let snapshot = editor.undo.pop().unwrap();
+        editor.restore(snapshot);
+        assert_eq!(editor.snapshot(), before);
         assert!(editor.apply_floor_action(mixed, FloorAction::Remove));
         assert_eq!(editor.rooms.len(), 2); // Upper floor remains.
         assert!(editor.stairs.is_empty());
