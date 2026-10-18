@@ -1,5 +1,9 @@
-//! Free-positioned pack props, shared by rendering, picking, validation and physics.
-use crate::pack::{Bounds, PropDef};
+//! Pack props, shared by rendering, picking, validation and physics.
+//!
+//! A prop either stands on the floor, stands on top of another prop, or (when
+//! its pack entry has a `mount`) hangs on a wall section. `Prop::position` is
+//! the model origin in all three cases; the floor it belongs to is derived.
+use crate::pack::{Bounds, PropDef, WallMount};
 use crate::*;
 
 /// Prop types in gallery order; the index is the protocol kind.
@@ -23,35 +27,107 @@ pub struct Prop {
 fn model_bounds(kind: usize) -> Option<Bounds> {
     crate::pack::get().prop_bounds(kind)
 }
+fn mount_of(kind: usize) -> Option<WallMount> {
+    types().get(kind).and_then(|def| def.mount)
+}
+fn quarter_turns(rotation: u8) -> Quat {
+    Quat::from_rotation_y(rotation as f32 * std::f32::consts::FRAC_PI_2)
+}
+/// The storey (a multiple of `floor_step`) at or below world height `y`.
+pub fn floor_level(y: f32) -> f32 {
+    let step = crate::pack::get().grid.floor_step as f32;
+    (y / step).floor() * step
+}
+/// Whether a floor prop at `y` stands on a storey floor rather than on another prop.
+fn on_floor(y: f32) -> bool {
+    y == floor_level(y)
+}
 impl Prop {
+    pub fn mount(&self) -> Option<WallMount> {
+        mount_of(self.kind)
+    }
+    /// The storey this prop belongs to: the floor its wall stands on, the floor
+    /// it stands on, or the floor of the prop stack it rests on.
+    pub fn floor(&self) -> f32 {
+        match self.mount() {
+            Some(mount) => floor_level(self.position[1] - mount.height),
+            None => floor_level(self.position[1]),
+        }
+    }
+    /// Gap between the stored y and the model's base: the pack's floor surface
+    /// on a storey floor, nothing when resting on another prop or a wall.
+    fn lift(&self) -> f32 {
+        if self.mount().is_none() && on_floor(self.position[1]) {
+            crate::pack::get().grid.floor_surface
+        } else {
+            0.
+        }
+    }
+    /// The direction a wall-mounted prop faces (into the room).
+    pub fn facing(&self) -> Vec3 {
+        quarter_turns(self.rotation) * Vec3::Z
+    }
     pub(crate) fn placement(&self) -> Option<Placement> {
+        let def = types().get(self.kind)?;
         let (min, max) = model_bounds(self.kind)?;
-        let center = (min + max) * 0.5;
-        let rotation = Quat::from_rotation_y(self.rotation as f32 * std::f32::consts::FRAC_PI_2);
-        let offset = rotation * Vec3::new(center.x, min.y, center.z);
-        let surface = crate::pack::get().grid.floor_surface;
-        let position = Vec3::from_array(self.position) + Vec3::Y * surface - offset;
+        let rotation = quarter_turns(self.rotation);
+        let position = if def.mount.is_some() {
+            // The model is authored around its wall anchor; spawn it as stored.
+            Vec3::from_array(self.position)
+        } else {
+            let center = (min + max) * 0.5;
+            let offset = rotation * Vec3::new(center.x, min.y, center.z);
+            Vec3::from_array(self.position) + Vec3::Y * self.lift() - offset
+        };
         Some(Placement {
-            asset: types().get(self.kind)?.model().into(),
+            asset: def.model().into(),
             position: position.to_array(),
             rotation: self.rotation,
             role: Role::Prop(self.kind),
-            // The prop's own floor, recovered from the grounded y exactly as before
-            // (rounding the stored y directly would turn some -0.0 levels into 0.0).
-            floor: (position.y - surface + min.y).round(),
+            floor: self.floor(),
         })
     }
     pub fn bounds(&self) -> Option<Bounds> {
         let (min, max) = model_bounds(self.kind)?;
+        if self.mount().is_some() {
+            let rotation = quarter_turns(self.rotation);
+            let origin = Vec3::from_array(self.position);
+            let mut lo = Vec3::INFINITY;
+            let mut hi = Vec3::NEG_INFINITY;
+            for corner in [
+                Vec3::new(min.x, min.y, min.z),
+                Vec3::new(max.x, min.y, min.z),
+                Vec3::new(min.x, min.y, max.z),
+                Vec3::new(max.x, min.y, max.z),
+                Vec3::new(min.x, max.y, min.z),
+                Vec3::new(max.x, max.y, min.z),
+                Vec3::new(min.x, max.y, max.z),
+                Vec3::new(max.x, max.y, max.z),
+            ] {
+                let p = origin + rotation * corner;
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            return Some((lo, hi));
+        }
         let size = max - min;
         let half = if self.rotation.is_multiple_of(2) {
             size * 0.5
         } else {
             Vec3::new(size.z, size.y, size.x) * 0.5
         };
-        let center = Vec3::from_array(self.position)
-            + Vec3::Y * (crate::pack::get().grid.floor_surface + size.y * 0.5);
+        let center = Vec3::from_array(self.position) + Vec3::Y * (self.lift() + size.y * 0.5);
         Some((center - half, center + half))
+    }
+    /// Half extent of the model along a wall running in `axis` (0 = X, 1 = Z)
+    /// when facing away from that wall.
+    fn half_along_wall(&self, axis: u8) -> Option<f32> {
+        let (min, max) = self.bounds()?;
+        Some(if axis == 0 {
+            (max.x - min.x) / 2.
+        } else {
+            (max.z - min.z) / 2.
+        })
     }
 }
 fn overlap(a: Bounds, b: Bounds) -> bool {
@@ -79,6 +155,77 @@ fn spawn_overlap(prop: &Prop, cell: Cell) -> bool {
 pub fn blocks_spawn(props: &[Prop], cell: Cell) -> bool {
     props.iter().any(|p| spawn_overlap(p, cell))
 }
+/// The prop (other than `ignore`) whose top surface a prop centred at `point` rests on.
+fn support_prop(level: &Snapshot, point: Vec3, ignore: Option<usize>) -> Option<usize> {
+    level.props.iter().enumerate().find_map(|(i, p)| {
+        if Some(i) == ignore || p.mount().is_some() {
+            return None;
+        }
+        let (min, max) = p.bounds()?;
+        let on_top = (max.y - point.y).abs() < 0.001
+            && (min.x..=max.x).contains(&point.x)
+            && (min.z..=max.z).contains(&point.z);
+        on_top.then_some(i)
+    })
+}
+/// The highest prop top on storey `floor` under the point (x, z), for stacking.
+pub fn support_at(level: &Snapshot, x: f32, z: f32, floor: f32) -> Option<f32> {
+    level
+        .props
+        .iter()
+        .filter(|p| p.mount().is_none() && p.floor() == floor)
+        .filter_map(|p| p.bounds())
+        .filter(|(min, max)| (min.x..=max.x).contains(&x) && (min.z..=max.z).contains(&z))
+        .map(|(_, max)| max.y)
+        .max_by(f32::total_cmp)
+}
+/// Wall mounting: the wall section a mounted prop hangs on and the room cell it faces.
+fn mounted_edge(level: &Snapshot, prop: &Prop, mount: WallMount) -> Result<Edge, &'static str> {
+    let pack = crate::pack::get();
+    let origin = Vec3::from_array(prop.position);
+    let floor = prop.floor();
+    if (origin.y - mount.height - floor).abs() > 0.001 {
+        return Err("Wall props hang at their pack height");
+    }
+    let normal = prop.facing();
+    let on_wall = origin - normal * mount.inset;
+    let edge = Edge::nearest(on_wall, floor as i32);
+    let expected_axis = if normal.x.abs() > 0.5 { 1 } else { 0 };
+    if edge.axis != expected_axis {
+        return Err("Wall props face away from their wall");
+    }
+    let center = edge.center();
+    let offset = on_wall - center;
+    let (along, across) = if edge.axis == 0 {
+        (offset.x, offset.z)
+    } else {
+        (offset.z, offset.x)
+    };
+    if across.abs() > 0.01 {
+        return Err("Keep wall props on the wall line");
+    }
+    let half = prop
+        .half_along_wall(edge.axis)
+        .ok_or("Prop model unavailable")?;
+    if along.abs() + half > pack.half_tile() + 0.001 {
+        return Err("Wall prop does not fit on this wall section");
+    }
+    if !rooms::wall_edges(&level.rooms, &level.regions, &level.stairs).contains(&edge) {
+        return Err("Mount wall props on a wall");
+    }
+    if level.walls.get(&edge).is_some_and(|s| s.is_open()) {
+        return Err("That wall section is open");
+    }
+    let facing_cell = Cell::from_point(on_wall + normal * pack.half_tile(), floor as i32);
+    if !level.rooms.contains(&facing_cell) {
+        return Err("Wall props face into a room");
+    }
+    let (min, max) = prop.bounds().ok_or("Prop model unavailable")?;
+    if min.y < floor - 0.001 || max.y > floor + pack.walls.height + 0.001 {
+        return Err("Wall prop does not fit within the wall height");
+    }
+    Ok(edge)
+}
 pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<(), &'static str> {
     if prop.kind >= types().len()
         || prop.rotation >= 4
@@ -87,40 +234,52 @@ pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<
         return Err("Invalid prop");
     }
     let bounds = prop.bounds().ok_or("Prop model unavailable")?;
-    let cells = support_cells(prop);
-    if cells.is_empty()
-        || cells.iter().any(|c| {
-            !c.in_bounds() || !level.rooms.contains(c) || !floors::safe_spawn(&level.floors, *c)
-        })
-    {
-        return Err("Place on solid room floor");
-    }
-    if cells
-        .iter()
-        .any(|c| level.stairs.iter().any(|s| s.required_cells().contains(c)))
-    {
-        return Err("Keep stairs and landings clear");
+    let pack = crate::pack::get();
+    if let Some(mount) = prop.mount() {
+        mounted_edge(level, prop, mount)?;
+    } else if on_floor(prop.position[1]) {
+        let cells = support_cells(prop);
+        if cells.is_empty()
+            || cells.iter().any(|c| {
+                !c.in_bounds() || !level.rooms.contains(c) || !floors::safe_spawn(&level.floors, *c)
+            })
+        {
+            return Err("Place on solid room floor");
+        }
+        if cells
+            .iter()
+            .any(|c| level.stairs.iter().any(|s| s.required_cells().contains(c)))
+        {
+            return Err("Keep stairs and landings clear");
+        }
+    } else if support_prop(level, Vec3::from_array(prop.position), ignore).is_none() {
+        return Err("Place on the floor or on top of another prop");
     }
     if level.spawn.is_some_and(|c| spawn_overlap(prop, c)) {
         return Err("Keep the spawn point clear");
     }
-    let edges = rooms::wall_edges(&level.rooms, &level.regions, &level.stairs);
-    let pack = crate::pack::get();
-    let (along, up, depth) = (
-        pack.half_tile(),
-        pack.walls.height / 2.,
-        pack.walls.clearance_half_depth,
-    );
-    if edges.iter().any(|e| {
-        let half = if e.axis == 0 {
-            Vec3::new(along, up, depth)
-        } else {
-            Vec3::new(depth, up, along)
-        };
-        let center = e.center() + Vec3::Y * up;
-        overlap(bounds, (center - half, center + half))
-    }) {
-        return Err("Prop overlaps a wall");
+    if prop.mount().is_none() {
+        let edges = rooms::wall_edges(&level.rooms, &level.regions, &level.stairs);
+        let (along, up, depth) = (
+            pack.half_tile(),
+            pack.walls.height / 2.,
+            pack.walls.clearance_half_depth,
+        );
+        if edges
+            .iter()
+            .filter(|e| !level.walls.get(e).is_some_and(|s| s.is_open()))
+            .any(|e| {
+                let half = if e.axis == 0 {
+                    Vec3::new(along, up, depth)
+                } else {
+                    Vec3::new(depth, up, along)
+                };
+                let center = e.center() + Vec3::Y * up;
+                overlap(bounds, (center - half, center + half))
+            })
+        {
+            return Err("Prop overlaps a wall");
+        }
     }
     if level
         .props
@@ -131,6 +290,115 @@ pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<
         return Err("Prop overlaps another prop");
     }
     Ok(())
+}
+/// A wall-mounted prop of `kind` hung on `edge`, facing `room` (one of the
+/// edge's adjacent cells), `along` units from the section's centre.
+pub fn mounted(kind: usize, edge: Edge, room: Cell, along: f32) -> Option<Prop> {
+    let mount = mount_of(kind)?;
+    let pack = crate::pack::get();
+    let center = edge.center();
+    let toward = room.center() - center;
+    let rotation = if edge.axis == 0 {
+        if toward.z > 0. { 0 } else { 2 }
+    } else if toward.x > 0. {
+        1
+    } else {
+        3
+    };
+    let mut prop = Prop {
+        kind,
+        position: [0., 0., 0.],
+        rotation,
+    };
+    let half = prop.half_along_wall(edge.axis)?;
+    let along = along.clamp(
+        -(pack.half_tile() - half).max(0.),
+        (pack.half_tile() - half).max(0.),
+    );
+    let normal = prop.facing();
+    let on_wall = center
+        + if edge.axis == 0 {
+            Vec3::X * along
+        } else {
+            Vec3::Z * along
+        };
+    let origin = on_wall + normal * mount.inset + Vec3::Y * mount.height;
+    prop.position = origin.to_array();
+    Some(prop)
+}
+/// The prop that would be placed from a cursor ray: wall props snap to the
+/// hovered wall section, floor props land on the floor plane or on top of the
+/// first prop the ray hits.
+pub fn under_cursor(
+    editor: &Editor,
+    kind: usize,
+    rotation: u8,
+    origin: Vec3,
+    direction: Vec3,
+    floor_point: Vec3,
+) -> Prop {
+    let height = editor.height;
+    let fallback = Prop {
+        kind,
+        position: [floor_point.x, height as f32, floor_point.z],
+        rotation,
+    };
+    if mount_of(kind).is_some() {
+        let edges = rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs);
+        let Some(edge) = walls::pick_edge(origin, direction, &edges, height) else {
+            return fallback;
+        };
+        let Some(distance) = walls::edge_distance(origin, direction, edge) else {
+            return fallback;
+        };
+        let hit = origin + direction * distance;
+        let center = edge.center();
+        let along = if edge.axis == 0 {
+            hit.x - center.x
+        } else {
+            hit.z - center.z
+        };
+        // Face the room the camera looks from, falling back to the other side.
+        let [a, b] = edge.adjacent();
+        let toward_camera = |cell: Cell| (cell.center() - center).dot(origin - center) > 0.;
+        let room = [a, b]
+            .into_iter()
+            .filter(|c| editor.rooms.contains(c))
+            .max_by_key(|c| toward_camera(*c))
+            .unwrap_or(a);
+        return mounted(kind, edge, room, along).unwrap_or(fallback);
+    }
+    // Stacking: the nearest prop top the ray passes through, if any.
+    let mut best: Option<(f32, Vec3)> = None;
+    if direction.y < -1e-6 {
+        for p in editor.props.iter().filter(|p| p.floor() == height as f32) {
+            if p.mount().is_some() {
+                continue;
+            }
+            let Some((min, max)) = p.bounds() else {
+                continue;
+            };
+            let t = (max.y - origin.y) / direction.y;
+            if t <= 0. {
+                continue;
+            }
+            let point = origin + direction * t;
+            if (min.x..=max.x).contains(&point.x)
+                && (min.z..=max.z).contains(&point.z)
+                && best.is_none_or(|(best_t, _)| t < best_t)
+            {
+                best = Some((t, Vec3::new(point.x, max.y, point.z)));
+            }
+        }
+    }
+    match best {
+        Some((_, point)) => Prop {
+            kind,
+            position: point.to_array(),
+            rotation,
+        },
+        None => fallback,
+    }
 }
 pub fn prune(level: &mut Snapshot) {
     let old = std::mem::take(&mut level.props);
@@ -158,11 +426,12 @@ pub fn pick(editor: &Editor, origin: Vec3, direction: Vec3) -> Option<usize> {
         .props
         .iter()
         .enumerate()
-        .filter(|(_, p)| p.position[1] == editor.height as f32)
+        .filter(|(_, p)| p.floor() == editor.height as f32)
         .filter_map(|(i, p)| {
             let (min, max) = p.bounds()?;
             let distance = walls::ray_box(origin, direction, min, max)?;
-            (distance < wall_distance).then_some((i, distance))
+            // Wall props sit inside the wall's pick box, so they win ties with it.
+            (distance <= wall_distance || p.mount().is_some()).then_some((i, distance))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
@@ -353,7 +622,7 @@ mod tests {
     #[test]
     fn models_are_centered_grounded_rotated_and_pickable_on_their_floor() {
         let mut e = editor();
-        for kind in 0..types().len() {
+        for kind in (0..types().len()).filter(|k| types()[*k].mount.is_none()) {
             for rotation in 0..4 {
                 let p = Prop {
                     rotation,
@@ -373,6 +642,119 @@ mod tests {
                 e.remove_prop(0);
             }
         }
+    }
+    #[test]
+    fn wall_props_hang_on_walls_face_the_room_and_pick_over_the_wall() {
+        let mut e = editor();
+        let banner = kind("banner_red");
+        let torch = kind("torch_mounted");
+        // The north wall of cell (0, 0, -1): room is on the +Z side (rotation 0).
+        let edge = Edge::side(Cell([0, 0, -1]), 0);
+        let prop = mounted(banner, edge, Cell([0, 0, -1]), 0.).unwrap();
+        assert_eq!(prop.rotation, 0);
+        assert_eq!(prop.position, [0., 0., -6.]);
+        assert_eq!(prop.floor(), 0.);
+        assert!(validate(&e.snapshot(), &prop, None).is_ok());
+        assert!(e.place_prop(prop.clone(), None));
+        // Wall props win the pick against their own wall.
+        assert_eq!(pick(&e, Vec3::new(0., 2., 3.), -Vec3::Z), Some(0));
+        // Facing the wrong way, off the wall line, hanging on an open section, or
+        // facing out of the level is rejected.
+        for (bad, reason) in [
+            (
+                Prop {
+                    rotation: 1,
+                    ..prop.clone()
+                },
+                "Wall props face away from their wall",
+            ),
+            (
+                Prop {
+                    position: [0., 0., -5.5],
+                    ..prop.clone()
+                },
+                "Keep wall props on the wall line",
+            ),
+            (
+                Prop {
+                    position: [0., 1., -6.],
+                    ..prop.clone()
+                },
+                "Wall props hang at their pack height",
+            ),
+            (
+                Prop {
+                    rotation: 2,
+                    ..prop.clone()
+                },
+                "Wall props face into a room",
+            ),
+        ] {
+            assert_eq!(validate(&e.snapshot(), &bad, None), Err(reason));
+        }
+        e.convert_wall(edge, crate::walls::style("Open"));
+        assert!(e.props.is_empty(), "opening the wall drops the banner");
+        // A torch hangs against the wall face at its pack height, offset along the wall.
+        let east = Edge::side(Cell([1, 0, 0]), 1);
+        let prop = mounted(torch, east, Cell([1, 0, 0]), 1.).unwrap();
+        assert_eq!(prop.rotation, 3);
+        assert!((prop.position[0] - 5.5).abs() < 1e-5);
+        assert!((prop.position[1] - 2.6).abs() < 1e-5);
+        assert!((prop.position[2] - 1.).abs() < 1e-5);
+        assert!(e.place_prop(prop, None));
+        // Too wide to fit beside the torch on the same section.
+        let triple = mounted(kind("banner_triple_red"), east, Cell([1, 0, 0]), 0.).unwrap();
+        assert_eq!(
+            validate(&e.snapshot(), &triple, None),
+            Err("Prop overlaps another prop")
+        );
+    }
+    #[test]
+    fn props_stack_on_prop_tops_and_fall_with_their_support() {
+        let mut e = editor();
+        let table = prop(kind("table_medium"), 0., 0.);
+        assert!(e.place_prop(table.clone(), None));
+        let top = table.bounds().unwrap().1.y;
+        let plate = Prop {
+            kind: kind("plate"),
+            position: [0.3, top, -0.2],
+            rotation: 0,
+        };
+        assert!(validate(&e.snapshot(), &plate, None).is_ok());
+        assert_eq!(plate.floor(), 0.);
+        assert!(e.place_prop(plate.clone(), None));
+        // The plate sits flush on the table and renders on the ground floor.
+        let placement = plate.placement().unwrap();
+        assert!((placement.position[1] - top).abs() < 1e-5);
+        assert_eq!(placement.floor, 0.);
+        // Nothing supports a prop floating beside the table or hanging over its edge.
+        let floating = Prop {
+            position: [3., top, 0.],
+            ..plate.clone()
+        };
+        assert_eq!(
+            validate(&e.snapshot(), &floating, None),
+            Err("Place on the floor or on top of another prop")
+        );
+        // The ray-cast preview lands on the table top (beside the plate).
+        let preview = under_cursor(
+            &e,
+            kind("candle"),
+            0,
+            Vec3::new(-0.5, 6., 0.5),
+            -Vec3::Y,
+            Vec3::new(-0.5, 0., 0.5),
+        );
+        assert!((preview.position[1] - top).abs() < 1e-5);
+        // Moving or removing the table takes the plate with it; undo restores both.
+        let before = e.snapshot();
+        assert!(e.place_prop(prop(kind("table_medium"), 3., 3.), Some(0)));
+        assert_eq!(e.props.len(), 1);
+        let snapshot = e.undo.pop().unwrap();
+        e.restore(snapshot);
+        assert_eq!(e.snapshot(), before);
+        assert!(e.remove_prop(0));
+        assert!(e.props.is_empty());
     }
     #[test]
     fn props_block_the_playtest_character_and_removal_clears_collision() {

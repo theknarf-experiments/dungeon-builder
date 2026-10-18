@@ -29,6 +29,14 @@ one-prop-per-cell limit. Continue clicking to place more of the same prop.
 a red outline marks a blocked one. The gallery stays visible only while **Tab**
 is held; level edits and camera movement are suspended while it is open. **Right-click / Escape** cancels placement.
 
+Props can also stand on top of other props: while placing, the preview snaps to
+the top of whatever prop is under the cursor (a plate on a table, a chest on a
+box). Moving or removing the supporting prop removes what rested on it, which
+undo restores. Wall-mounted props (banners, torches, shelves, the sword and
+shield) snap to the wall section under the cursor, facing into the room, at the
+height their pack entry sets. The gallery shows one page at a time: **PgUp /
+PgDn**, the arrow keys or the scroll wheel turn pages while **Tab** is held.
+
 Click an existing prop to select it. Use **Move**, then click its new position;
 **Rotate** or **R / Shift+R** changes its orientation. **Remove prop**, **Backspace**,
 or **Delete** removes only the selected prop. **Ctrl/Cmd+Z** undoes each placement,
@@ -66,6 +74,9 @@ dungeon-cli wall 5 1 east Door            # sides: 0/north = -Z, 1/east = +X, 2/
 dungeon-cli floor Dirt 0 0 2 3
 dungeon-cli stairs add 4 3 --rotation 1
 dungeon-cli prop place chest 8.5 2.2 --rotation 2
+dungeon-cli prop place plate 8.5 2.2 --on 0  # stand on prop 0 (the chest)
+dungeon-cli prop mount banner_red 5 1 east    # hang on the wall beside a cell
+dungeon-cli wall 0 2 south Open               # remove a wall section entirely
 dungeon-cli prop check table_medium 8 2  # dry run with the rejection reason
 dungeon-cli spawn set 1 1
 dungeon-cli play start && dungeon-cli play move forward --frames 90 && dungeon-cli play state
@@ -85,6 +96,15 @@ entry's id always reaches that entry. Exported levels and `state` always use ids
 edge, for example `DoorScaffold` / `Door / scaffold`. Before the asset-pack
 refactor every open door reported `Door`; any entry in `open_doors` is an open
 door, whatever its style.
+
+**F** toggles a free camera (WASD fly, Q/E down and up, arrows or right-drag to
+look); remotely, `dungeon-cli view set --position 10 6 20 --look-at 6 1 4` places
+it anywhere for a screenshot and `view set --orbit` returns to the orbit camera.
+
+`levels/` holds remakes of the asset pack's sample scenes built this way
+(`dungeon-cli level import levels/kaykit_sample2.json`, then press **H** to show
+the balcony floor). `dungeon-cli screenshot shot.png --clean` captures without
+the grid and help text.
 
 Edits made remotely are undoable with **Ctrl/Cmd+Z** like any other, and
 rejected actions return the same reason the UI would show (for example
@@ -163,7 +183,18 @@ its mask matches the vertex. Validation requires one bit for `end`, `0b0101` or
   "wall_portcullis")` to `walls.styles`. Add `door: true` when the model contains
   a leaf node whose name ends with `doors.leaf_suffix`. Playtesting swings that
   node about its own pivot. The first style is always the plain wall, meaning
-  "no override".
+  "no override". A style with `open: true` and no asset leaves the edge without
+  any wall or collision, for rooms shown from an open side; a low model such as
+  the bundled `barrier` makes a railing for balconies.
+- **Wall-mounted prop**: add `mount: Some((height: 2.6, inset: 0.5))` to a prop
+  entry. `height` is the model origin above the floor and `inset` its distance
+  from the wall's centre line toward the room (0 for models authored around the
+  centre line such as banners, half the wall thickness for models authored
+  against the wall face). The model's +Z must face into the room; the editor
+  turns it to match the wall.
+- **Light-emitting prop**: add `light: Some((color: (1.0, 0.6, 0.25), intensity:
+  60000.0, range: 14.0, offset: (0.0, 0.7, 0.4)))` to a prop entry for a point
+  light in the model's local space (linear RGB, lumens, world units).
 - **Floor style**: append `(label: "Moss", safe_spawn: true, recipe: ...)` to
   `floors.styles`, using one of the recipes below. The first style is the default
   for unpainted cells.

@@ -49,6 +49,10 @@ impl WallStyle {
     pub fn is_door(self) -> bool {
         self.def().door
     }
+    /// The edge is left without a wall model or collision.
+    pub fn is_open(self) -> bool {
+        self.def().open
+    }
 }
 
 /// The style named `id` in the installed pack; panics on an unknown id.

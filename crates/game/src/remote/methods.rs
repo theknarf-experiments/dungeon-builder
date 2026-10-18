@@ -38,6 +38,7 @@ pub(super) fn register(plugin: RemotePlugin) -> RemotePlugin {
         .with_method_main("editor.undo", undo)
         .with_method_main("editor.height.set", height_set)
         .with_method_main("editor.show_all", show_all)
+        .with_method_main("editor.overlays", overlays)
         .with_method_main("editor.select", select)
         .with_method_main("editor.level.import", level_import)
         .with_method_main("editor.level.clear", level_clear)
@@ -98,6 +99,10 @@ fn stair_json(stair: &Stair) -> Value {
     })
 }
 
+fn mount_json(mount: Option<crate::pack::WallMount>) -> Value {
+    json!(mount.map(|m| json!({ "height": m.height, "inset": m.inset })))
+}
+
 fn prop_json(index: Option<usize>, prop: &Prop) -> Value {
     let def = &props::types()[prop.kind];
     json!({
@@ -106,7 +111,84 @@ fn prop_json(index: Option<usize>, prop: &Prop) -> Value {
         "label": def.label,
         "position": prop.position,
         "rotation": prop.rotation,
+        "floor": prop.floor(),
+        "mount": mount_json(def.mount),
+        "facing": def.mount.map(|_| prop.facing().to_array()),
         "bounds": prop.bounds().map(|(min, max)| json!({ "min": min.to_array(), "max": max.to_array() })),
+    })
+}
+
+/// The room cell a wall prop on `edge` faces: `hint` when it is a room beside the
+/// edge, otherwise whichever adjacent cell is room floor.
+fn wall_room(level: &Snapshot, edge: Edge, hint: Option<Cell>) -> Result<Cell, BrpError> {
+    let adjacent = edge.adjacent();
+    if let Some(cell) = hint.filter(|c| adjacent.contains(c) && level.rooms.contains(c)) {
+        return Ok(cell);
+    }
+    adjacent
+        .into_iter()
+        .find(|c| level.rooms.contains(c))
+        .ok_or_else(|| rejected("No room beside that wall"))
+}
+
+/// Decode a prop from `kind` plus either `position` (with optional `on`, the
+/// index of the prop it rests on), or `wall` (plus `along`) for mounted props.
+/// `base` supplies defaults when repositioning an existing prop.
+fn prop_from_params(
+    p: &Value,
+    editor: &Editor,
+    kind: usize,
+    base: Option<&Prop>,
+) -> Result<Prop, BrpError> {
+    let height = height_param(p, editor)?;
+    let level = editor.snapshot();
+    let mount = props::types()[kind].mount;
+    if let Some(wall) = p.get("wall").filter(|v| !v.is_null()) {
+        if mount.is_none() {
+            return Err(invalid("wall is only for wall-mounted prop kinds"));
+        }
+        let edge = edge_param(wall, height)?;
+        let hint = cell_param(wall, "cell", height)?;
+        let room = wall_room(&level, edge, hint)?;
+        let along = f32_param(p, "along")?.unwrap_or(0.);
+        return props::mounted(kind, edge, room, along)
+            .ok_or_else(|| rejected("Prop model unavailable"));
+    }
+    let rotation = match (rotation_param(p, "rotation")?, direction_param(p)?) {
+        (Some(absolute), _) => absolute,
+        (None, Some(turn)) => (base.map_or(0, |b| b.rotation) + turn) % 4,
+        (None, None) => base.map_or(0, |b| b.rotation),
+    };
+    let mut position = match position_param(p, "position", height)? {
+        Some(position) => position,
+        None => base
+            .map(|b| b.position)
+            .ok_or_else(|| invalid("position or wall is required"))?,
+    };
+    let flat = p
+        .get("position")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.len() == 2);
+    if let Some(on) = p.get("on").filter(|v| !v.is_null()) {
+        let support = prop_index(&json!({ "index": on }), editor)?;
+        let (_, max) = editor.props[support]
+            .bounds()
+            .ok_or_else(|| rejected("Supporting prop model unavailable"))?;
+        position[1] = max.y;
+    } else if mount.is_none() && flat {
+        // A flat position over another prop stands on top of it, as the cursor does.
+        if let Some(top) = props::support_at(&level, position[0], position[2], height as f32) {
+            position[1] = top;
+        }
+    } else if mount.is_some() && flat {
+        return Err(invalid(
+            "wall-mounted props take wall: {cell, side} (and along), or a full [x, y, z] position",
+        ));
+    }
+    Ok(Prop {
+        kind,
+        position,
+        rotation,
     })
 }
 
@@ -168,7 +250,15 @@ fn tool_json(tool: &RoomTool, editor: &Editor) -> Value {
 }
 
 fn view_json(view: &View) -> Value {
-    json!({ "target": view.target.to_array(), "yaw": view.yaw, "distance": view.distance })
+    json!({
+        "mode": if view.free.is_some() { "free" } else { "orbit" },
+        "target": view.target.to_array(),
+        "yaw": view.yaw,
+        "distance": view.distance,
+        "free": view.free.map(|f| json!({
+            "position": f.position.to_array(), "yaw": f.yaw, "pitch": f.pitch,
+        })),
+    })
 }
 
 fn play_json(editor: &Editor, play: &Playtest) -> Value {
@@ -539,10 +629,12 @@ fn catalog(_: In<Option<Value>>) -> BrpResult {
                 "kind": def.id,
                 "label": def.label,
                 "size": prop.bounds().map(|(min, max)| (max - min).to_array()),
+                "mount": mount_json(def.mount),
             })
         }).collect::<Vec<_>>(),
         "wall_styles": WallStyle::all().enumerate().map(|(i, s)| json!({
             "index": i, "name": style_name(s), "label": s.label(), "asset": s.asset(),
+            "open": s.is_open(), "door": s.is_door(),
         })).collect::<Vec<_>>(),
         "floor_styles": floors::styles().iter().enumerate().map(|(i, s)| json!({
             "index": i, "label": s.label, "safe_spawn": s.safe_spawn,
@@ -814,13 +906,8 @@ fn prop_place(
     mut dirty: ResMut<Dirty>,
 ) -> BrpResult {
     let p = params(params_in);
-    let height = height_param(&p, &editor)?;
-    let prop = Prop {
-        kind: prop_kind_value(required(&p, "kind")?)?,
-        position: position_param(&p, "position", height)?
-            .ok_or_else(|| invalid("position is required"))?,
-        rotation: rotation_param(&p, "rotation")?.unwrap_or(0),
-    };
+    let kind = prop_kind_value(required(&p, "kind")?)?;
+    let prop = prop_from_params(&p, &editor, kind, None)?;
     props::validate(&editor.snapshot(), &prop, None).map_err(rejected)?;
     if !editor.place_prop(prop.clone(), None) {
         return Err(rejected("Prop could not be placed"));
@@ -842,17 +929,15 @@ fn reposition(
     default_turn: Option<u8>,
 ) -> BrpResult {
     let index = prop_index(p, editor)?;
-    let height = height_param(p, editor)?;
     let current = editor.props[index].clone();
-    let mut prop = current.clone();
-    if let Some(position) = position_param(p, "position", height)? {
-        prop.position = position;
+    let mut prop = prop_from_params(p, editor, current.kind, Some(&current))?;
+    if let Some(turn) = default_turn
+        && rotation_param(p, "rotation")?.is_none()
+        && direction_param(p)?.is_none()
+        && p.get("wall").is_none_or(Value::is_null)
+    {
+        prop.rotation = (prop.rotation + turn) % 4;
     }
-    prop.rotation = match (rotation_param(p, "rotation")?, direction_param(p)?) {
-        (Some(absolute), _) => absolute,
-        (None, Some(turn)) => (prop.rotation + turn) % 4,
-        (None, None) => (prop.rotation + default_turn.unwrap_or(0)) % 4,
-    };
     if prop == current {
         return Err(rejected("Prop is already there"));
     }
@@ -917,13 +1002,8 @@ fn prop_remove(
 /// Dry run: would this prop be accepted, and if not, why?
 fn prop_check(In(params_in): In<Option<Value>>, editor: Res<Editor>) -> BrpResult {
     let p = params(params_in);
-    let height = height_param(&p, &editor)?;
-    let prop = Prop {
-        kind: prop_kind_value(required(&p, "kind")?)?,
-        position: position_param(&p, "position", height)?
-            .ok_or_else(|| invalid("position is required"))?,
-        rotation: rotation_param(&p, "rotation")?.unwrap_or(0),
-    };
+    let kind = prop_kind_value(required(&p, "kind")?)?;
+    let prop = prop_from_params(&p, &editor, kind, None)?;
     let ignore = match p.get("ignore") {
         None | Some(Value::Null) => None,
         Some(_) => Some(prop_index(&json!({ "index": p["ignore"] }), &editor)?),
@@ -1019,6 +1099,18 @@ fn show_all(
             .ok_or_else(|| invalid("enabled must be a boolean"))?,
     };
     Ok(tool_json(&tool, &editor))
+}
+
+/// Show or hide the editor overlays (grid, gizmos, help text) for clean captures.
+fn overlays(In(params_in): In<Option<Value>>, mut overlays: ResMut<Overlays>) -> BrpResult {
+    let p = params(params_in);
+    overlays.0 = match p.get("enabled") {
+        None | Some(Value::Null) => !overlays.0,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("enabled must be a boolean"))?,
+    };
+    Ok(json!({ "enabled": overlays.0 }))
 }
 
 /// Mirror a click: select a floor rectangle, a wall edge or a prop, or clear.
@@ -1237,8 +1329,49 @@ fn view_get(_: In<Option<Value>>, view: Res<View>) -> BrpResult {
     Ok(view_json(&view))
 }
 
-fn view_set(In(params_in): In<Option<Value>>, mut view: ResMut<View>) -> BrpResult {
+/// Orbit camera: `target`, `yaw`, `distance`. Free camera: `position` plus
+/// `yaw`/`pitch` or a `look_at` point. `free: false` returns to the orbit.
+fn view_set(
+    In(params_in): In<Option<Value>>,
+    mut view: ResMut<View>,
+    camera: Query<&Transform, With<EditorCamera>>,
+) -> BrpResult {
     let p = params(params_in);
+    if p.get("free").and_then(Value::as_bool) == Some(false) {
+        view.free = None;
+    }
+    let position = position_param(&p, "position", 0)?;
+    let look_at = position_param(&p, "look_at", 0)?;
+    let wants_free = position.is_some()
+        || look_at.is_some()
+        || p.get("pitch").is_some_and(|v| !v.is_null())
+        || p.get("free").and_then(Value::as_bool) == Some(true);
+    if wants_free {
+        let mut free = view.free.unwrap_or_else(|| {
+            camera
+                .single()
+                .map(FreeCamera::from_transform)
+                .unwrap_or(FreeCamera {
+                    position: Vec3::new(24., 30., 24.),
+                    yaw: 0.,
+                    pitch: 0.,
+                })
+        });
+        if let Some(position) = position {
+            free.position = Vec3::from_array(position);
+        }
+        if let Some(target) = look_at {
+            free = FreeCamera::looking_at(free.position, Vec3::from_array(target));
+        }
+        if let Some(yaw) = f32_param(&p, "yaw")? {
+            free.yaw = yaw;
+        }
+        if let Some(pitch) = f32_param(&p, "pitch")? {
+            free.pitch = pitch.clamp(-1.55, 1.55);
+        }
+        view.free = Some(free);
+        return Ok(view_json(&view));
+    }
     if let Some(target) = position_param(&p, "target", view.target.y as i32)? {
         view.target = Vec3::from_array(target);
     }
@@ -1579,14 +1712,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(placed["index"], 0);
+        // Half over the first chest: not inside its top, so it stays on the floor and collides.
         let blocked = world
             .run_system_with(
                 place,
-                Some(json!({ "kind": "chest", "position": [4.0, 4.0] })),
+                Some(json!({ "kind": "chest", "position": [5.2, 4.0] })),
             )
             .unwrap()
             .unwrap_err();
         assert_eq!(blocked.message, "Prop overlaps another prop");
+        // Fully over it, a flat position stands on top of it instead.
+        let stacked = world
+            .run_system_with(
+                place,
+                Some(json!({ "kind": "candle", "position": [4.0, 4.0] })),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(stacked["prop"]["position"][1].as_f64().unwrap() > 1.0);
+        let remove = world.register_system(prop_remove);
+        world
+            .run_system_with(remove, Some(json!({ "index": stacked["index"] })))
+            .unwrap()
+            .unwrap();
         let stairs = world.register_system(stairs_add);
         let added = world
             .run_system_with(stairs, Some(json!({ "cell": [0, 0], "rotation": 2 })))
@@ -1610,8 +1758,9 @@ mod tests {
             )
             .unwrap();
         assert!(missing.is_err());
+        // Undo the wall, the stairs, the candle removal, the candle and the chest.
         let undo = world.register_system(undo);
-        for _ in 0..3 {
+        for _ in 0..5 {
             world.run_system_with(undo, None).unwrap().unwrap();
         }
         let e = world.resource::<Editor>();

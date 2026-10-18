@@ -62,6 +62,10 @@
             (id: "OpenScaffold", label: "Open scaffold", asset: "wall_open_scaffold"),
             (id: "Shelves", label: "Wall with shelves", asset: "wall_shelves"),
             (id: "Sloped", label: "Sloped wall", asset: "wall_sloped"),
+            // An open style leaves the edge without any wall, for rooms shown
+            // from an open side or balconies; a railing is a low barrier.
+            (id: "Open", label: "No wall (open side)", open: true),
+            (id: "Railing", label: "Railing", asset: "barrier"),
         ],
     ),
     // The stair is one model spanning one tile and rising one `floor_step`.
@@ -185,9 +189,16 @@
             ),
         ],
     ),
-    // Free-positioned props, in gallery order. A prop's index in this list is
-    // its protocol kind, so the list is append-only: never reorder or remove
-    // entries. `model` defaults to `id` and names the model file to spawn.
+    // Props, in gallery order. A prop's index in this list is its protocol
+    // kind, so the list is append-only: never reorder or remove entries.
+    // `model` defaults to `id` and names the model file to spawn. Props without
+    // `mount` stand on the floor or on top of another prop; `mount` hangs a prop
+    // on a wall section: `height` is the model origin above the floor and
+    // `inset` its distance from the wall's centre line toward the room (0 for
+    // models authored around the centre line such as banners, 0.5 for models
+    // authored against the wall face). The model's +Z faces into the room.
+    // `light` attaches a point light (linear RGB colour, lumens, range, offset
+    // from the model origin) for torches and candles.
     props: [
         (id: "chest", label: "Chest"),
         (id: "chest_gold", label: "Gold chest"),
@@ -199,5 +210,52 @@
         (id: "table_medium", label: "Table"),
         (id: "bed_frame", label: "Bed"),
         (id: "pillar", label: "Pillar"),
+        (id: "table_medium_tablecloth", label: "Table with cloth"),
+        (id: "table_long", label: "Long table"),
+        (id: "table_long_tablecloth", label: "Long table with cloth"),
+        (id: "table_long_broken", label: "Broken long table"),
+        (id: "stool", label: "Stool"),
+        (id: "bed_floor", label: "Floor bed"),
+        (id: "bed_decorated", label: "Decorated bed"),
+        (id: "box_small", label: "Small box"),
+        (id: "box_large", label: "Large box"),
+        (id: "box_stacked", label: "Stacked boxes"),
+        (id: "barrel_large_decorated", label: "Decorated barrel"),
+        (id: "barrel_small_stack", label: "Small barrel stack"),
+        (id: "keg", label: "Keg"),
+        (id: "trunk_medium_A", label: "Trunk"),
+        (id: "column", label: "Column"),
+        (id: "coin", label: "Coin"),
+        (id: "coin_stack_small", label: "Small coin stack"),
+        (id: "coin_stack_medium", label: "Coin stack"),
+        (id: "coin_stack_large", label: "Coin pile"),
+        (id: "candle", label: "Candle"),
+        (id: "candle_lit", label: "Lit candle", light: Some((color: (1.0, 0.75, 0.4), intensity: 4000.0, range: 6.0, offset: (0.0, 1.0, 0.0)))),
+        (id: "candle_triple", label: "Three candles"),
+        (id: "candle_thin", label: "Thin candle"),
+        (id: "candle_melted", label: "Melted candle"),
+        (id: "bottle_A_green", label: "Green bottle"),
+        (id: "bottle_A_brown", label: "Brown bottle"),
+        (id: "bottle_B_green", label: "Green flask"),
+        (id: "bottle_C_brown", label: "Brown jug"),
+        (id: "plate", label: "Plate"),
+        (id: "plate_food_A", label: "Plate of food"),
+        (id: "plate_food_B", label: "Plate of bread"),
+        (id: "plate_stack", label: "Plate stack"),
+        (id: "keyring", label: "Keyring"),
+        (id: "key", label: "Key"),
+        (id: "banner_red", label: "Red banner", mount: Some((height: 0.0, inset: 0.0))),
+        (id: "banner_green", label: "Green banner", mount: Some((height: 0.0, inset: 0.0))),
+        (id: "banner_blue", label: "Blue banner", mount: Some((height: 0.0, inset: 0.0))),
+        (id: "banner_yellow", label: "Yellow banner", mount: Some((height: 0.0, inset: 0.0))),
+        (id: "banner_shield_red", label: "Shield banner", mount: Some((height: 0.0, inset: 0.0))),
+        (id: "banner_triple_red", label: "Triple banner", mount: Some((height: 0.0, inset: 0.0))),
+        (id: "sword_shield", label: "Sword and shield", mount: Some((height: 2.4, inset: 0.5))),
+        (id: "torch_mounted", label: "Wall torch", mount: Some((height: 2.6, inset: 0.5)), light: Some((color: (1.0, 0.6, 0.25), intensity: 60000.0, range: 14.0, offset: (0.0, 0.7, 0.4)))),
+        (id: "shelf_small", label: "Wall shelf", mount: Some((height: 2.0, inset: 0.5))),
+        (id: "shelf_small_candles", label: "Wall shelf with candles", mount: Some((height: 2.0, inset: 0.5))),
+        (id: "shelf_large", label: "Wide wall shelf", mount: Some((height: 2.0, inset: 0.5))),
+        (id: "shelves", label: "Shelves", mount: Some((height: 0.0, inset: 0.25))),
+        (id: "keyring_hanging", label: "Hanging keyring", mount: Some((height: 2.2, inset: 0.5))),
     ],
 )

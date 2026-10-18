@@ -169,7 +169,7 @@ pub fn toggle_door(
     Some(edge)
 }
 #[derive(Component)]
-struct PlayButton;
+pub(crate) struct PlayButton;
 #[derive(Component)]
 struct Crosshair;
 #[derive(Component)]
@@ -374,7 +374,7 @@ fn update_help(
         button.0 = "Return to editor [Esc]".into();
         crosshair.display = Display::Flex;
     } else {
-        help.0="Drag to select floor / Click wall / Right-click deselect\n1-9 switch floor\nH show all floors\nWASD pan / Q E orbit / wheel zoom / Ctrl+Z undo".into();
+        help.0="Drag to select floor / Click wall / Right-click deselect\n1-9 switch floor\nH show all floors\nWASD pan / Q E orbit / wheel zoom / Ctrl+Z undo\nF free camera: WASD fly / Q E down up / arrows or right-drag look".into();
         if !play.notice.is_empty() {
             help.0.push('\n');
             help.0.push_str(&play.notice);
@@ -490,8 +490,17 @@ mod tests {
                 .filter(|k| crate::pack::get().prop_bounds(*k).is_some())
                 .count()
         );
-        assert!(thumbnail_cameras.iter(app.world()).all(|c| c.is_active));
-        let point = crate::prop_picker::card_rect(2, Vec2::new(1280., 720.)).center();
+        // Only the first gallery page renders thumbnails.
+        let size = Vec2::new(1280., 720.);
+        let first_page = crate::prop_picker::page_size(size);
+        assert_eq!(
+            thumbnail_cameras
+                .iter(app.world())
+                .filter(|c| c.is_active)
+                .count(),
+            first_page.min(crate::props::types().len())
+        );
+        let point = crate::prop_picker::card_rect(2, size).center();
         crate::prop_picker::choose(
             &mut app.world_mut().resource_mut::<RoomTool>(),
             point,

@@ -25,7 +25,8 @@ pub struct PackManifest {
     pub props: Vec<PropDef>,
 }
 
-/// One free-positioned prop. `id` is its stable protocol name.
+/// One prop. `id` is its stable protocol name. Without `mount` the prop stands
+/// on the floor (or on top of another prop); with it the prop hangs on a wall.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PropDef {
@@ -34,6 +35,39 @@ pub struct PropDef {
     /// Model to spawn; defaults to `id`.
     #[serde(default)]
     pub model: Option<String>,
+    /// Present for props that hang on a wall section instead of standing on the floor.
+    #[serde(default)]
+    pub mount: Option<WallMount>,
+    /// A point light the prop emits, for torches and candles.
+    #[serde(default)]
+    pub light: Option<PropLight>,
+}
+
+/// A point light attached to a prop, in the model's local space.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PropLight {
+    /// Linear RGB colour, each 0..=1.
+    pub color: [f32; 3],
+    /// Luminous power in lumens.
+    pub intensity: f32,
+    /// Range in world units.
+    pub range: f32,
+    /// Offset of the light from the model origin.
+    pub offset: [f32; 3],
+}
+
+/// How a wall-mounted prop's model origin sits against a wall. The model's +Z
+/// faces into the room; the editor turns it to match the wall.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WallMount {
+    /// Height of the model origin above the floor the wall stands on.
+    pub height: f32,
+    /// Distance from the wall's centre line to the model origin, toward the room
+    /// (0 for models authored around the wall centre, half the wall thickness for
+    /// models authored against the wall face).
+    pub inset: f32,
 }
 
 impl PropDef {
@@ -100,10 +134,15 @@ pub struct Walls {
 pub struct WallStyleDef {
     pub id: String,
     pub label: String,
+    /// Model spanning the edge; may be empty only for an `open` style.
+    #[serde(default)]
     pub asset: String,
     /// The model contains a door leaf that playtesting can open.
     #[serde(default)]
     pub door: bool,
+    /// No model at all: the edge is left open, with no wall or collision.
+    #[serde(default)]
+    pub open: bool,
 }
 
 /// Models placed on grid vertices where plain wall edges meet, by arm count.
@@ -348,6 +387,7 @@ impl Pack {
             .styles
             .iter()
             .enumerate()
+            .filter(|(_, s)| !s.open)
             .map(|(i, s)| (format!("walls.styles[{i}].asset"), &s.asset));
         let floors = pack.floors.styles.iter().enumerate().flat_map(|(i, s)| {
             s.recipe
@@ -476,6 +516,25 @@ fn validate_props(props: &[PropDef]) -> Result<(), String> {
         if prop.model().is_empty() {
             return Err(format!("props[{i}].model must not be empty"));
         }
+        if let Some(mount) = prop.mount
+            && !(mount.height.is_finite() && mount.inset.is_finite())
+        {
+            return Err(format!(
+                "props[{i}].mount must have finite height and inset"
+            ));
+        }
+        if let Some(light) = prop.light
+            && !(light.intensity.is_finite()
+                && light.intensity >= 0.
+                && light.range.is_finite()
+                && light.range > 0.
+                && light.color.iter().all(|c| (0. ..=1.).contains(c))
+                && light.offset.iter().all(|o| o.is_finite()))
+        {
+            return Err(format!(
+                "props[{i}].light needs a colour in 0..=1, a non-negative intensity, a positive range and a finite offset"
+            ));
+        }
     }
     validate_ids("props", "id", props.iter().map(|p| p.id.as_str()))
 }
@@ -496,7 +555,14 @@ fn validate_wall_styles(styles: &[WallStyleDef]) -> Result<(), String> {
         if style.id.is_empty() {
             return Err(format!("walls.styles[{i}].id must not be empty"));
         }
-        if style.asset.is_empty() {
+        if style.open {
+            if i == 0 {
+                return Err("walls.styles[0] is the plain wall and cannot be open".into());
+            }
+            if style.door {
+                return Err(format!("walls.styles[{i}] cannot be both open and a door"));
+            }
+        } else if style.asset.is_empty() {
             return Err(format!("walls.styles[{i}].asset must not be empty"));
         }
     }

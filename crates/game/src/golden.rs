@@ -62,8 +62,9 @@ pub(crate) fn busy_editor() -> Editor {
         .into_iter()
         .filter(|edge| edge.vertex.0[1] == 0)
         .collect();
-    let chosen: Vec<_> = edges.iter().step_by(5).take(18).copied().collect();
-    assert_eq!(chosen.len(), 18);
+    let styles = WallStyle::count() - 1;
+    let chosen: Vec<_> = edges.iter().step_by(4).take(styles).copied().collect();
+    assert_eq!(chosen.len(), styles);
     for (edge, style) in chosen.into_iter().zip(WallStyle::all().skip(1)) {
         assert!(e.convert_wall(edge, style));
     }
@@ -84,7 +85,8 @@ pub(crate) fn busy_editor() -> Editor {
     }
     // Props are pushed directly (no validation) so every kind is present.
     for k in 0..props::types().len() {
-        let y = if k == 9 { 4. } else { 0. };
+        let floor = if k == 9 { 4. } else { 0. };
+        let y = floor + props::types()[k].mount.map_or(0., |m| m.height);
         e.props.push(props::Prop {
             kind: k,
             position: [0.5 + 2.5 * k as f32, y, 30.25],
@@ -176,7 +178,7 @@ fn kaykit_placements_are_stable() {
         "floor_tile_big_grate_open",
         "floor_tile_big_spikes",
     ];
-    expected.extend(WallStyle::all().map(|s| s.asset()));
+    expected.extend(WallStyle::all().filter(|s| !s.is_open()).map(|s| s.asset()));
     expected.extend(props::types().iter().map(|t| t.model()));
     let missing: Vec<_> = expected.iter().filter(|a| !assets.contains(*a)).collect();
     assert!(missing.is_empty(), "fixture misses assets: {missing:?}");

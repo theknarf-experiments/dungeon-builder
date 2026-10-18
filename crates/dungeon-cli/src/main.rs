@@ -163,7 +163,12 @@ enum Command {
         /// Give up after this many seconds
         #[arg(long, default_value_t = 15.)]
         timeout: f64,
+        /// Hide the grid, gizmos and help text while capturing
+        #[arg(long)]
+        clean: bool,
     },
+    /// Show or hide the editor overlays (grid, gizmos, help text); omit to toggle
+    Overlays { state: Option<OnOff> },
     /// Ask the game to exit
     Quit,
     /// Call any remote method directly, including Bevy's built-in world.* methods
@@ -259,6 +264,22 @@ enum PropCmd {
         z: f32,
         #[arg(long, default_value_t = 0)]
         rotation: i32,
+        /// Stand on top of the prop with this index instead of on the floor
+        #[arg(long)]
+        on: Option<usize>,
+    },
+    /// Hang a wall-mounted prop (banner, torch, shelf...) on the wall beside a cell
+    Mount {
+        kind: String,
+        /// Cell x beside the wall
+        x: i32,
+        /// Cell z beside the wall
+        z: i32,
+        /// Which side of the cell: 0-3 or north/east/south/west
+        side: String,
+        /// Offset along the wall section from its centre, in world units
+        #[arg(long, default_value_t = 0.)]
+        along: f32,
     },
     /// Move an existing prop (by index) to a new position
     Move {
@@ -268,6 +289,15 @@ enum PropCmd {
         /// New rotation in quarter turns; keeps the current one if omitted
         #[arg(long)]
         rotation: Option<i32>,
+        /// Stand on top of the prop with this index instead of on the floor
+        #[arg(long)]
+        on: Option<usize>,
+        /// For wall props: treat X Z as a cell and rehang on this side of it
+        #[arg(long)]
+        side: Option<String>,
+        /// With --side: offset along the wall section from its centre
+        #[arg(long, default_value_t = 0.)]
+        along: f32,
     },
     /// Rotate an existing prop (defaults to one quarter turn right)
     Rotate {
@@ -337,7 +367,8 @@ enum LevelCmd {
 enum ViewCmd {
     /// Camera target, yaw and distance
     Get,
-    /// Change camera target, yaw (radians) and/or distance
+    /// Orbit camera: change target, yaw (radians) and/or distance. Free camera:
+    /// give --position with --yaw/--pitch or --look-at; --orbit returns to the orbit
     Set {
         #[arg(long, num_args = 3, value_names = ["X", "Y", "Z"])]
         target: Option<Vec<f32>>,
@@ -345,6 +376,18 @@ enum ViewCmd {
         yaw: Option<f32>,
         #[arg(long)]
         distance: Option<f32>,
+        /// Free camera position in world units (like the F key)
+        #[arg(long, num_args = 3, value_names = ["X", "Y", "Z"])]
+        position: Option<Vec<f32>>,
+        /// Free camera pitch in radians (negative looks down)
+        #[arg(long)]
+        pitch: Option<f32>,
+        /// Point the free camera at this world position
+        #[arg(long, num_args = 3, value_names = ["X", "Y", "Z"])]
+        look_at: Option<Vec<f32>>,
+        /// Leave free camera mode
+        #[arg(long)]
+        orbit: bool,
     },
     /// Back to the default view, like the Home key
     Reset,
@@ -627,9 +670,20 @@ fn run(cli: Cli) -> Result<Value, Failure> {
                 x,
                 z,
                 rotation,
+                on,
             } => {
-                let mut p =
-                    json!({ "kind": style_value(&kind), "position": [x, z], "rotation": rotation });
+                let mut p = json!({ "kind": style_value(&kind), "position": [x, z], "rotation": rotation, "on": on });
+                with_height(&mut p, height);
+                client.call("editor.prop.place", p)
+            }
+            PropCmd::Mount {
+                kind,
+                x,
+                z,
+                side,
+                along,
+            } => {
+                let mut p = json!({ "kind": style_value(&kind), "wall": edge(x, z, &side), "along": along });
                 with_height(&mut p, height);
                 client.call("editor.prop.place", p)
             }
@@ -638,8 +692,18 @@ fn run(cli: Cli) -> Result<Value, Failure> {
                 x,
                 z,
                 rotation,
+                on,
+                side,
+                along,
             } => {
-                let mut p = json!({ "index": index, "position": [x, z], "rotation": rotation });
+                let mut p = match side {
+                    Some(side) => {
+                        json!({ "index": index, "wall": edge(x as i32, z as i32, &side), "along": along })
+                    }
+                    None => {
+                        json!({ "index": index, "position": [x, z], "rotation": rotation, "on": on })
+                    }
+                };
                 with_height(&mut p, height);
                 client.call("editor.prop.move", p)
             }
@@ -729,9 +793,17 @@ fn run(cli: Cli) -> Result<Value, Failure> {
                 target,
                 yaw,
                 distance,
+                position,
+                pitch,
+                look_at,
+                orbit,
             } => client.call(
                 "view.set",
-                json!({ "target": target, "yaw": yaw, "distance": distance }),
+                json!({
+                    "target": target, "yaw": yaw, "distance": distance,
+                    "position": position, "pitch": pitch, "look_at": look_at,
+                    "free": if orbit { Some(false) } else { None },
+                }),
             ),
             ViewCmd::Reset => client.call("view.reset", Value::Null),
         },
@@ -801,7 +873,21 @@ fn run(cli: Cli) -> Result<Value, Failure> {
             path,
             after,
             timeout,
-        } => client.screenshot(&path, after, timeout),
+            clean,
+        } => {
+            if clean {
+                client.call("editor.overlays", json!({ "enabled": false }))?;
+            }
+            let result = client.screenshot(&path, after, timeout);
+            if clean {
+                client.call("editor.overlays", json!({ "enabled": true }))?;
+            }
+            result
+        }
+        Command::Overlays { state } => client.call(
+            "editor.overlays",
+            json!({ "enabled": state.map(|s| matches!(s, OnOff::On)) }),
+        ),
         Command::Quit => client.call("app.quit", Value::Null),
         Command::Raw { method, params } => {
             let params = match params {

@@ -402,7 +402,9 @@ pub(crate) fn placements_with(
     objects.extend(
         overrides
             .iter()
-            .filter(|(edge, _)| edges.contains(edge))
+            .filter(|(edge, style)| {
+                edges.contains(edge) && !pack.walls.styles[style.0 as usize].open
+            })
             .map(|(edge, style)| {
                 placement(
                     &pack.walls.styles[style.0 as usize].asset,
@@ -558,7 +560,14 @@ mod tests {
             let mut overrides = WallOverrides::new();
             crate::walls::set_style(&mut overrides, edge, style);
             let p = placements(&cells, &overrides, &BTreeSet::new(), &vec![]);
-            assert_eq!(p.iter().filter(|p| p.asset == style.asset()).count(), 1);
+            let sections = p
+                .iter()
+                .filter(|p| matches!(p.role, Role::WallSection { .. }))
+                .count();
+            assert_eq!(sections, if style.is_open() { 0 } else { 1 });
+            if !style.is_open() {
+                assert_eq!(p.iter().filter(|p| p.asset == style.asset()).count(), 1);
+            }
             assert_eq!(p.iter().filter(|p| p.asset == "wall_half").count(), 2);
             assert_eq!(p.iter().filter(|p| p.asset == "wall_corner").count(), 2);
             crate::walls::set_style(&mut overrides, edge, WallStyle::PLAIN);
@@ -569,6 +578,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn open_sections_leave_a_gap_that_keeps_its_junction_arms_closed() {
+        let cells: BTreeSet<_> = rectangle(Cell([0, 0, 0]), Cell([1, 0, 0]))
+            .unwrap()
+            .into_iter()
+            .collect();
+        let overrides =
+            WallOverrides::from([(Edge::side(Cell([0, 0, 0]), 2), crate::walls::style("Open"))]);
+        let p = placements(&cells, &overrides, &BTreeSet::new(), &vec![]);
+        assert!(!p.iter().any(|p| matches!(p.role, Role::WallSection { .. })));
+        assert!(p.iter().all(|p| !p.asset.is_empty()));
+        // The opened edge still ends its neighbours with end pieces instead of corners.
+        assert_eq!(p.iter().filter(|p| p.asset == "wall_half").count(), 2);
+        assert_eq!(p.iter().filter(|p| p.asset == "wall_corner").count(), 3);
+    }
     #[test]
     fn room_edits_remove_only_overrides_without_a_surviving_wall() {
         let mut cells = BTreeSet::new();

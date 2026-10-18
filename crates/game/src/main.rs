@@ -113,6 +113,7 @@ fn main() {
     .init_resource::<View>()
     .init_resource::<RoomTool>()
     .init_resource::<Dirty>()
+    .init_resource::<Overlays>()
     .add_systems(
         Startup,
         (
@@ -132,6 +133,7 @@ fn main() {
             floor_visibility,
             update_wall_highlight,
             update_floor_highlight,
+            overlay_visibility,
             draw_grid,
             update_inspector,
             update_floor_inspector,
@@ -231,6 +233,8 @@ impl Editor {
         }
         self.remember();
         walls::set_style(&mut self.walls, edge, style);
+        // Props hanging on a section that opened lose their wall.
+        self.prune_props();
         self.status = format!("Selected wall: {}", style.label());
         true
     }
@@ -417,6 +421,8 @@ impl Editor {
         self.remember();
         if let Some(i) = replacing {
             self.props[i] = prop;
+            // Anything that rested on the old position loses its support.
+            self.prune_props();
         } else {
             self.props.push(prop);
         }
@@ -429,6 +435,7 @@ impl Editor {
         }
         self.remember();
         self.props.remove(index);
+        self.prune_props();
         true
     }
 
@@ -448,6 +455,7 @@ struct RoomTool {
     hovered_wall: Option<Edge>,
     wall_page: usize,
     props_open: bool,
+    gallery_page: usize,
     selected_prop: Option<usize>,
     placing_prop: Option<usize>,
     moving_prop: Option<usize>,
@@ -604,11 +612,40 @@ fn floor_panel_height(editor: &Editor, selection: FloorSelection) -> f32 {
         }
 }
 
+/// A camera placed anywhere, looking along `yaw` (about Y) and `pitch` (about X).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FreeCamera {
+    position: Vec3,
+    yaw: f32,
+    pitch: f32,
+}
+impl FreeCamera {
+    fn from_transform(transform: &Transform) -> Self {
+        let (yaw, pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
+        Self {
+            position: transform.translation,
+            yaw,
+            pitch,
+        }
+    }
+    fn looking_at(position: Vec3, target: Vec3) -> Self {
+        Self::from_transform(&Transform::from_translation(position).looking_at(target, Vec3::Y))
+    }
+    fn rotation(&self) -> Quat {
+        Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.)
+    }
+    fn transform(&self) -> Transform {
+        Transform::from_translation(self.position).with_rotation(self.rotation())
+    }
+}
+
+/// The editor camera: an orbit around `target`, or a free camera when `free` is set.
 #[derive(Resource)]
 struct View {
     target: Vec3,
     yaw: f32,
     distance: f32,
+    free: Option<FreeCamera>,
 }
 impl Default for View {
     fn default() -> Self {
@@ -616,6 +653,7 @@ impl Default for View {
             target: Vec3::ZERO,
             yaw: 0.7,
             distance: 38.0,
+            free: None,
         }
     }
 }
@@ -805,8 +843,11 @@ fn setup(mut commands: Commands) {
 #[derive(Component)]
 struct EditorCamera;
 
+#[allow(clippy::too_many_arguments)]
 fn navigate(
     keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
     time: Res<Time>,
     mut wheel: MessageReader<MouseWheel>,
     mut view: ResMut<View>,
@@ -821,6 +862,64 @@ fn navigate(
     let dt = time.delta_secs();
     if keys.just_pressed(KeyCode::Home) {
         *view = View::default();
+    }
+    if keys.just_pressed(KeyCode::KeyF) {
+        view.free = match view.free {
+            Some(_) => None,
+            None => Some(FreeCamera::from_transform(&camera)),
+        };
+    }
+    if let Some(mut free) = view.free {
+        // Fly: WASD along the view, Q/E down and up, arrows or right-drag to look.
+        let mut movement = Vec3::ZERO;
+        for (key, delta) in [
+            (KeyCode::KeyW, -Vec3::Z),
+            (KeyCode::KeyS, Vec3::Z),
+            (KeyCode::KeyA, -Vec3::X),
+            (KeyCode::KeyD, Vec3::X),
+        ] {
+            if keys.pressed(key) {
+                movement += delta;
+            }
+        }
+        let mut vertical = 0.;
+        if keys.pressed(KeyCode::KeyQ) {
+            vertical -= 1.;
+        }
+        if keys.pressed(KeyCode::KeyE) {
+            vertical += 1.;
+        }
+        let speed = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+            40.
+        } else {
+            14.
+        };
+        if !keys.pressed(KeyCode::ControlLeft) && !keys.pressed(KeyCode::SuperLeft) {
+            free.position +=
+                (free.rotation() * movement.normalize_or_zero() + Vec3::Y * vertical) * dt * speed;
+        }
+        let turn = 1.4 * dt;
+        if keys.pressed(KeyCode::ArrowLeft) {
+            free.yaw += turn;
+        }
+        if keys.pressed(KeyCode::ArrowRight) {
+            free.yaw -= turn;
+        }
+        if keys.pressed(KeyCode::ArrowUp) {
+            free.pitch += turn;
+        }
+        if keys.pressed(KeyCode::ArrowDown) {
+            free.pitch -= turn;
+        }
+        if mouse.pressed(MouseButton::Right) {
+            free.yaw -= motion.delta.x * 0.0025;
+            free.pitch -= motion.delta.y * 0.0025;
+        }
+        free.pitch = free.pitch.clamp(-1.55, 1.55);
+        wheel.clear();
+        view.free = Some(free);
+        **camera = free.transform();
+        return;
     }
     let mut movement = Vec3::ZERO;
     if keys.pressed(KeyCode::KeyW) {
@@ -866,11 +965,50 @@ fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Pl
     if let Some(edge) = physics::door_edge(placement) {
         commands.entity(entity).insert(playtest::DoorRoot(edge));
     }
+    if let Role::Prop(kind) = placement.role
+        && let Some(light) = props::types().get(kind).and_then(|def| def.light)
+    {
+        commands.spawn((
+            ChildOf(entity),
+            PointLight {
+                color: Color::linear_rgb(light.color[0], light.color[1], light.color[2]),
+                intensity: light.intensity,
+                range: light.range,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(Vec3::from_array(light.offset)),
+        ));
+    }
 }
 
 /// Set when the level changed and the placed models must be regenerated.
 #[derive(Resource, Default)]
 struct Dirty(bool);
+
+/// Whether the grid, gizmos and help text are drawn; off for clean captures.
+#[derive(Resource)]
+struct Overlays(bool);
+impl Default for Overlays {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+type OverlayNodes = Or<(With<EditorHelp>, With<playtest::PlayButton>)>;
+
+fn overlay_visibility(overlays: Res<Overlays>, mut nodes: Query<&mut Visibility, OverlayNodes>) {
+    if !overlays.is_changed() {
+        return;
+    }
+    for mut visibility in &mut nodes {
+        *visibility = if overlays.0 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
 
 fn rebuild(
     mut commands: Commands,
@@ -909,6 +1047,8 @@ fn edit(
     mut room_tool: ResMut<RoomTool>,
     mut dirty: ResMut<Dirty>,
     play: Res<playtest::Playtest>,
+    view: Res<View>,
+    mut wheel: MessageReader<MouseWheel>,
 ) {
     if play.active {
         return;
@@ -918,6 +1058,24 @@ fn edit(
     if room_tool.props_open {
         room_tool.drag = None;
         room_tool.hovered_wall = None;
+        let size = Vec2::new(window.width(), window.height());
+        let scroll: f32 = wheel.read().map(|event| event.y).sum();
+        let mut page = prop_picker::current_page(&room_tool, size) as i32;
+        if keys.just_pressed(KeyCode::PageDown)
+            || keys.just_pressed(KeyCode::ArrowRight)
+            || keys.just_pressed(KeyCode::ArrowDown)
+            || scroll < 0.
+        {
+            page += 1;
+        }
+        if keys.just_pressed(KeyCode::PageUp)
+            || keys.just_pressed(KeyCode::ArrowLeft)
+            || keys.just_pressed(KeyCode::ArrowUp)
+            || scroll > 0.
+        {
+            page -= 1;
+        }
+        room_tool.gallery_page = page.clamp(0, prop_picker::page_count(size) as i32 - 1) as usize;
         if mouse.just_pressed(MouseButton::Left)
             && let Some(cursor) = window.cursor_position()
         {
@@ -948,7 +1106,10 @@ fn edit(
     if !window.focused {
         room_tool.drag = None;
     }
-    if mouse.just_pressed(MouseButton::Right) || keys.just_pressed(KeyCode::Escape) {
+    // In free-camera mode the right button looks around instead of deselecting.
+    if (mouse.just_pressed(MouseButton::Right) && view.free.is_none())
+        || keys.just_pressed(KeyCode::Escape)
+    {
         room_tool.drag = None;
         room_tool.selected_wall = None;
         room_tool.selected_floor = None;
@@ -1079,11 +1240,14 @@ fn edit(
             )
         {
             if let Some(kind) = room_tool.placing_prop {
-                let prop = props::Prop {
+                let prop = props::under_cursor(
+                    &editor,
                     kind,
-                    position: [point.x, editor.height as f32, point.z],
-                    rotation: room_tool.prop_rotation,
-                };
+                    room_tool.prop_rotation,
+                    ray.origin,
+                    ray.direction.as_vec3(),
+                    point,
+                );
                 room_tool.prop_preview = Some(prop.clone());
                 if mouse.just_pressed(MouseButton::Left) {
                     let replacing = room_tool.moving_prop;
@@ -1355,8 +1519,9 @@ fn draw_grid(
     view: Res<View>,
     tool: Res<RoomTool>,
     play: Res<playtest::Playtest>,
+    overlays: Res<Overlays>,
 ) {
-    if play.active {
+    if play.active || !overlays.0 {
         return;
     }
     if let Some(spawn) = editor.spawn
