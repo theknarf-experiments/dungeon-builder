@@ -152,12 +152,17 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
             ));
             let center = (min + max) * 0.5;
             let diagonal = (max - min).length();
-            commands.spawn((
-                ThumbnailModel,
-                WorldAssetRoot(server.load(crate::pack::get().scene_path(&placement.asset))),
-                Transform::from_translation(Vec3::from_array(placement.position)),
-                RenderLayers::layer(1),
-            ));
+            let model = commands
+                .spawn((
+                    ThumbnailModel,
+                    WorldAssetRoot(server.load(crate::pack::get().scene_path(&placement.asset))),
+                    Transform::from_translation(Vec3::from_array(placement.position)),
+                    RenderLayers::layer(1),
+                ))
+                .id();
+            if !def.poses.is_empty() {
+                commands.entity(model).insert(crate::PosedProp(kind));
+            }
             commands.spawn((
                 ThumbnailCamera(kind),
                 Camera3d::default(),

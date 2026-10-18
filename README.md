@@ -301,6 +301,10 @@ its mask matches the vertex. Validation requires one bit for `end`, `0b0101` or
   centre line such as banners, half the wall thickness for models authored
   against the wall face). The model's +Z must face into the room; the editor
   turns it to match the wall.
+- **Posed prop**: `poses: [(suffix: "_lid", axis: X, degrees: -110.0)]` turns
+  every node of the model whose name ends with the suffix about its own axis
+  once the model loads, so one mesh can also serve as an open chest
+  (`chest_open` in the bundled pack reuses `chest`).
 - **Light-emitting prop**: add `light: Some((color: (1.0, 0.6, 0.25), intensity:
   150000.0, range: 10.0, offset: (0.0, 0.45, 0.8)))` to a prop entry for a point
   light in the model's local space (linear RGB, lumens, world units). Put it

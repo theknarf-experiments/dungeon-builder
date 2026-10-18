@@ -295,32 +295,6 @@
   {
    "bounds": {
     "max": [
-     0.7229018807411194,
-     5.350000381469727,
-     2.8499999046325684
-    ],
-    "min": [
-     -0.7229018807411194,
-     4.050000190734863,
-     1.149999976158142
-    ]
-   },
-   "facing": null,
-   "floor": 4.0,
-   "index": 6,
-   "kind": "chest_gold",
-   "label": "Gold chest",
-   "mount": null,
-   "position": [
-    0.0,
-    4.0,
-    2.0
-   ],
-   "rotation": 1
-  },
-  {
-   "bounds": {
-    "max": [
      0.9795559048652648,
      4.528233528137207,
      4.048172473907471
@@ -333,7 +307,7 @@
    },
    "facing": null,
    "floor": 4.0,
-   "index": 7,
+   "index": 6,
    "kind": "coin_stack_small",
    "label": "Small coin stack",
    "mount": null,
@@ -359,7 +333,7 @@
    },
    "facing": null,
    "floor": 4.0,
-   "index": 8,
+   "index": 7,
    "kind": "keg",
    "label": "Keg",
    "mount": null,
@@ -385,7 +359,7 @@
    },
    "facing": null,
    "floor": 4.0,
-   "index": 9,
+   "index": 8,
    "kind": "box_small",
    "label": "Small box",
    "mount": null,
@@ -411,7 +385,7 @@
    },
    "facing": null,
    "floor": 4.0,
-   "index": 10,
+   "index": 9,
    "kind": "bottle_C_brown",
    "label": "Brown jug",
    "mount": null,
@@ -437,7 +411,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 11,
+   "index": 10,
    "kind": "box_large",
    "label": "Large box",
    "mount": null,
@@ -463,7 +437,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 12,
+   "index": 11,
    "kind": "box_small",
    "label": "Small box",
    "mount": null,
@@ -489,7 +463,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 13,
+   "index": 12,
    "kind": "box_small",
    "label": "Small box",
    "mount": null,
@@ -515,7 +489,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 14,
+   "index": 13,
    "kind": "chest",
    "label": "Chest",
    "mount": null,
@@ -541,7 +515,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 15,
+   "index": 14,
    "kind": "barrel_large",
    "label": "Barrel",
    "mount": null,
@@ -567,7 +541,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 16,
+   "index": 15,
    "kind": "bottle_B_green",
    "label": "Green flask",
    "mount": null,
@@ -593,7 +567,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 17,
+   "index": 16,
    "kind": "bottle_A_green",
    "label": "Green bottle",
    "mount": null,
@@ -619,7 +593,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 18,
+   "index": 17,
    "kind": "table_long_broken",
    "label": "Broken long table",
    "mount": null,
@@ -645,7 +619,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 19,
+   "index": 18,
    "kind": "stool",
    "label": "Stool",
    "mount": null,
@@ -671,7 +645,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 20,
+   "index": 19,
    "kind": "stool",
    "label": "Stool",
    "mount": null,
@@ -697,7 +671,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 21,
+   "index": 20,
    "kind": "keyring",
    "label": "Keyring",
    "mount": null,
@@ -723,7 +697,7 @@
    },
    "facing": null,
    "floor": 0.0,
-   "index": 22,
+   "index": 21,
    "kind": "candle",
    "label": "Candle",
    "mount": null,
@@ -733,6 +707,32 @@
     9.399999618530272
    ],
    "rotation": 0
+  },
+  {
+   "bounds": {
+    "max": [
+     0.7229018807411194,
+     5.350000381469727,
+     2.8499999046325684
+    ],
+    "min": [
+     -0.7229018807411194,
+     4.050000190734863,
+     1.149999976158142
+    ]
+   },
+   "facing": null,
+   "floor": 4.0,
+   "index": 22,
+   "kind": "chest_gold_open",
+   "label": "Open gold chest",
+   "mount": null,
+   "position": [
+    0.0,
+    4.0,
+    2.0
+   ],
+   "rotation": 1
   }
  ],
  "regions": [

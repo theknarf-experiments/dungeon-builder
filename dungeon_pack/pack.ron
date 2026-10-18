@@ -65,7 +65,7 @@
             // An open style leaves the edge without any wall, for rooms shown
             // from an open side or balconies; a railing is a low barrier.
             (id: "Open", label: "No wall (open side)", open: true),
-            (id: "Railing", label: "Railing", asset: "barrier"),
+            (id: "Railing", label: "Railing", asset: "barrier_column"),
         ],
     ),
     // Every stair rises one `floor_step`. `under_floor` is laid beneath each
@@ -369,6 +369,10 @@
         (id: "shelf_large", label: "Wide wall shelf", mount: Some((height: 2.0, inset: 0.5))),
         (id: "shelves", label: "Shelves", mount: Some((height: 0.0, inset: 0.25))),
         (id: "keyring_hanging", label: "Hanging keyring", mount: Some((height: 2.2, inset: 0.5))),
+        // The same chest meshes with their lid node swung open; `poses` turns
+        // every node whose name ends with the suffix about its own axis.
+        (id: "chest_open", label: "Open chest", model: Some("chest"), poses: [(suffix: "_lid", axis: X, degrees: -110.0)]),
+        (id: "chest_gold_open", label: "Open gold chest", model: Some("chest_gold"), poses: [(suffix: "_lid", axis: X, degrees: -110.0)]),
     ],
     // Scene lighting and camera response, tuned against the pack's sample renders.
     // Every field is optional; a missing one takes the editor's plain look (see
@@ -380,11 +384,11 @@
     // `threshold` glow, which keeps it to torch and candle flames.
     lighting: (
         background: (0.181, 0.165, 0.224),
-        ambient: (color: (0.95, 0.95, 1.0), brightness: 1100.0),
-        sun: (color: (1.0, 0.93, 0.82), illuminance: 6000.0, direction: (0.45, 1.6, 0.9), shadows: true),
-        fill: Some((color: (0.9, 0.92, 1.0), illuminance: 1800.0, direction: (1.0, 0.7, 0.3), shadows: false)),
+        ambient: (color: (0.95, 0.95, 1.0), brightness: 450.0),
+        sun: (color: (1.0, 0.93, 0.82), illuminance: 12000.0, direction: (0.45, 1.6, 0.9), shadows: true),
+        fill: Some((color: (0.9, 0.92, 1.0), illuminance: 1000.0, direction: (1.0, 0.7, 0.3), shadows: false)),
         tonemapping: KhronosPbrNeutral,
-        exposure_ev100: 10.7,
+        exposure_ev100: 11.2,
         bloom: Some((intensity: 0.2, threshold: 1.8, threshold_softness: 0.3)),
     ),
 )

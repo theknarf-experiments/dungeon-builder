@@ -226,7 +226,7 @@ wall_scaffold 62.0 0.0 32.0 1 floor=0.0 door=None
 wall_open_scaffold 62.0 0.0 44.0 1 floor=0.0 door=None
 wall_shelves 68.0 0.0 42.0 0 floor=0.0 door=None
 wall_sloped 74.0 0.0 44.0 1 floor=0.0 door=None
-barrier 80.0 0.0 14.0 0 floor=0.0 door=None
+barrier_column 80.0 0.0 14.0 0 floor=0.0 door=None
 stairs_narrow 42.0 0.0 24.0 3 floor=0.0 door=None
 stairs_narrow 66.0 0.0 48.0 1 floor=0.0 door=None
 stairs_narrow 84.0 0.0 2.0 0 floor=0.0 door=None
@@ -1053,6 +1053,8 @@ shelf_small_candles 133.0 2.0 30.25 1 floor=0.0 door=None
 shelf_large 135.5 2.0 30.25 2 floor=0.0 door=None
 shelves 138.0 0.0 30.25 3 floor=0.0 door=None
 keyring_hanging 140.5 2.2 30.25 0 floor=0.0 door=None
+chest 142.9771 0.05000024 30.25 1 floor=0.0 door=None
+chest_gold 145.5 0.05000024 30.272902 2 floor=0.0 door=None
 chest 1.1 0.05000024 20.577099 0 floor=0.0 door=None
 chest 5.077099 0.05000024 20.6 1 floor=0.0 door=None
 chest 9.1 0.05000024 20.622902 2 floor=0.0 door=None

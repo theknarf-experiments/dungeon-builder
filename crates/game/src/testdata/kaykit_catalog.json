@@ -753,6 +753,28 @@
           1.2195329666137695,
           0.383497953414917
         ]
+      },
+      {
+        "index": 57,
+        "kind": "chest_open",
+        "label": "Open chest",
+        "mount": null,
+        "size": [
+          1.7000000476837158,
+          1.3000001907348633,
+          1.4458037614822388
+        ]
+      },
+      {
+        "index": 58,
+        "kind": "chest_gold_open",
+        "label": "Open gold chest",
+        "mount": null,
+        "size": [
+          1.7000000476837158,
+          1.3000001907348633,
+          1.4458037614822388
+        ]
       }
     ],
     "sides": {
@@ -1006,7 +1028,7 @@
         "open": true
       },
       {
-        "asset": "barrier",
+        "asset": "barrier_column",
         "door": false,
         "index": 20,
         "label": "Railing",
@@ -3177,6 +3199,58 @@
       {
         "bounds": {
           "max": [
+            143.722900390625,
+            1.3500001430511475,
+            31.100000381469727
+          ],
+          "min": [
+            142.277099609375,
+            0.050000011920928955,
+            29.399999618530273
+          ]
+        },
+        "facing": null,
+        "floor": 0.0,
+        "index": 57,
+        "kind": "chest_open",
+        "label": "Open chest",
+        "mount": null,
+        "position": [
+          143.0,
+          0.0,
+          30.25
+        ],
+        "rotation": 1
+      },
+      {
+        "bounds": {
+          "max": [
+            146.35000610351562,
+            1.3500001430511475,
+            30.972902297973633
+          ],
+          "min": [
+            144.64999389648438,
+            0.050000011920928955,
+            29.527097702026367
+          ]
+        },
+        "facing": null,
+        "floor": 0.0,
+        "index": 58,
+        "kind": "chest_gold_open",
+        "label": "Open gold chest",
+        "mount": null,
+        "position": [
+          145.5,
+          0.0,
+          30.25
+        ],
+        "rotation": 2
+      },
+      {
+        "bounds": {
+          "max": [
             1.9500000476837158,
             1.3500001430511475,
             21.32290267944336
@@ -3189,7 +3263,7 @@
         },
         "facing": null,
         "floor": 0.0,
-        "index": 57,
+        "index": 59,
         "kind": "chest",
         "label": "Chest",
         "mount": null,
@@ -3215,7 +3289,7 @@
         },
         "facing": null,
         "floor": 0.0,
-        "index": 58,
+        "index": 60,
         "kind": "chest",
         "label": "Chest",
         "mount": null,
@@ -3241,7 +3315,7 @@
         },
         "facing": null,
         "floor": 0.0,
-        "index": 59,
+        "index": 61,
         "kind": "chest",
         "label": "Chest",
         "mount": null,
@@ -3267,7 +3341,7 @@
         },
         "facing": null,
         "floor": 0.0,
-        "index": 60,
+        "index": 62,
         "kind": "chest",
         "label": "Chest",
         "mount": null,

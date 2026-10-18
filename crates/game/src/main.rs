@@ -132,6 +132,7 @@ fn main() {
             update_wall_highlight,
             update_floor_highlight,
             overlay_visibility,
+            pose_props,
             draw_grid,
             update_inspector,
             update_floor_inspector,
@@ -1126,6 +1127,13 @@ fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Pl
         commands.entity(entity).insert(playtest::DoorRoot(edge));
     }
     if let Role::Prop(kind) = placement.role
+        && props::types()
+            .get(kind)
+            .is_some_and(|def| !def.poses.is_empty())
+    {
+        commands.entity(entity).insert(PosedProp(kind));
+    }
+    if let Role::Prop(kind) = placement.role
         && let Some(light) = props::types().get(kind).and_then(|def| def.light)
     {
         commands.spawn((
@@ -1145,6 +1153,40 @@ fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Pl
 /// Set when the level changed and the placed models must be regenerated.
 #[derive(Resource, Default)]
 struct Dirty(bool);
+
+/// A spawned prop model whose pack entry poses some of its nodes.
+#[derive(Component)]
+pub(crate) struct PosedProp(pub usize);
+/// A node that has received its pose.
+#[derive(Component)]
+struct Posed;
+
+/// glTF scenes load asynchronously, so pose matching nodes as they appear.
+fn pose_props(
+    mut commands: Commands,
+    roots: Query<(Entity, &PosedProp)>,
+    children: Query<&Children>,
+    mut nodes: Query<(&Name, &mut Transform), Without<Posed>>,
+) {
+    for (root, posed) in &roots {
+        let Some(def) = props::types().get(posed.0) else {
+            continue;
+        };
+        for entity in children.iter_descendants(root) {
+            let Ok((name, mut transform)) = nodes.get_mut(entity) else {
+                continue;
+            };
+            for pose in def
+                .poses
+                .iter()
+                .filter(|p| name.as_str().ends_with(&p.suffix))
+            {
+                transform.rotation *= pose.rotation();
+            }
+            commands.entity(entity).insert(Posed);
+        }
+    }
+}
 
 /// Whether the grid, gizmos and help text are drawn; off for clean captures.
 #[derive(Resource)]

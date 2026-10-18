@@ -44,6 +44,38 @@ pub struct PropDef {
     /// A point light the prop emits, for torches and candles.
     #[serde(default)]
     pub light: Option<PropLight>,
+    /// Fixed rotations applied to named nodes of the model once it loads, so one
+    /// mesh can serve as both a closed and an open chest.
+    #[serde(default)]
+    pub poses: Vec<NodePose>,
+}
+
+/// A rotation applied to every model node whose name ends with `suffix`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePose {
+    pub suffix: String,
+    pub axis: PoseAxis,
+    /// Degrees about the node's own axis, added to its authored rotation.
+    pub degrees: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub enum PoseAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl NodePose {
+    pub fn rotation(&self) -> bevy::math::Quat {
+        let radians = self.degrees.to_radians();
+        match self.axis {
+            PoseAxis::X => bevy::math::Quat::from_rotation_x(radians),
+            PoseAxis::Y => bevy::math::Quat::from_rotation_y(radians),
+            PoseAxis::Z => bevy::math::Quat::from_rotation_z(radians),
+        }
+    }
 }
 
 /// A point light attached to a prop, in the model's local space.
@@ -797,6 +829,14 @@ fn validate_props(props: &[PropDef]) -> Result<(), String> {
             return Err(format!(
                 "props[{i}].mount must have finite height and inset"
             ));
+        }
+        for (j, pose) in prop.poses.iter().enumerate() {
+            if pose.suffix.is_empty() {
+                return Err(format!("props[{i}].poses[{j}].suffix must not be empty"));
+            }
+            if !pose.degrees.is_finite() {
+                return Err(format!("props[{i}].poses[{j}].degrees must be finite"));
+            }
         }
         if let Some(light) = prop.light
             && !(light.intensity.is_finite()
