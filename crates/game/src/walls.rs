@@ -1,105 +1,66 @@
-use crate::rooms::Edge;
+use crate::{pack::WallStyleDef, rooms::Edge};
 use bevy::prelude::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A wall section style: an index into the pack's `walls.styles`.
+/// Index 0 is the plain wall, which is never stored as an override.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WallStyle {
-    Plain,
-    Door,
-    DoorScaffold,
-    WindowOpen,
-    WindowClosed,
-    WindowOpenScaffold,
-    WindowClosedScaffold,
-    ArchedWindowOpen,
-    ArchedWindowGated,
-    ArchedWindowGatedScaffold,
-    Grate,
-    Pillar,
-    Arch,
-    Broken,
-    Cracked,
-    Scaffold,
-    OpenScaffold,
-    Shelves,
-    Sloped,
-}
+pub struct WallStyle(pub u16);
 
 impl WallStyle {
-    pub const ALL: [Self; 19] = [
-        Self::Plain,
-        Self::Door,
-        Self::DoorScaffold,
-        Self::WindowOpen,
-        Self::WindowClosed,
-        Self::WindowOpenScaffold,
-        Self::WindowClosedScaffold,
-        Self::ArchedWindowOpen,
-        Self::ArchedWindowGated,
-        Self::ArchedWindowGatedScaffold,
-        Self::Grate,
-        Self::Pillar,
-        Self::Arch,
-        Self::Broken,
-        Self::Cracked,
-        Self::Scaffold,
-        Self::OpenScaffold,
-        Self::Shelves,
-        Self::Sloped,
-    ];
+    pub const PLAIN: Self = Self(0);
 
+    /// Number of styles in the installed pack.
+    pub fn count() -> usize {
+        crate::pack::get().walls.styles.len()
+    }
+    /// Every style in editor order, starting with [`WallStyle::PLAIN`].
+    pub fn all() -> impl ExactSizeIterator<Item = Self> {
+        // Validation caps the count at u16::MAX.
+        (0..Self::count()).map(|i| Self(i as u16))
+    }
+    pub fn get(i: usize) -> Option<Self> {
+        (i < Self::count()).then_some(Self(i as u16))
+    }
+    /// The style whose pack `id` is `id`.
+    #[cfg(test)]
+    pub fn named(id: &str) -> Option<Self> {
+        Self::all().find(|s| s.id() == id)
+    }
+    pub fn def(self) -> &'static WallStyleDef {
+        let styles = &crate::pack::get().walls.styles;
+        styles.get(self.0 as usize).unwrap_or_else(|| {
+            panic!(
+                "wall style {} out of range for {} pack styles",
+                self.0,
+                styles.len()
+            )
+        })
+    }
+    pub fn id(self) -> &'static str {
+        &self.def().id
+    }
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Plain => "Plain wall",
-            Self::Door => "Door",
-            Self::DoorScaffold => "Door / scaffold",
-            Self::WindowOpen => "Open window",
-            Self::WindowClosed => "Closed window",
-            Self::WindowOpenScaffold => "Open window / scaffold",
-            Self::WindowClosedScaffold => "Closed window / scaffold",
-            Self::ArchedWindowOpen => "Open arched window",
-            Self::ArchedWindowGated => "Grated arched window",
-            Self::ArchedWindowGatedScaffold => "Grated arch / scaffold",
-            Self::Grate => "Grate",
-            Self::Pillar => "Wall with pillar",
-            Self::Arch => "Arch",
-            Self::Broken => "Broken wall",
-            Self::Cracked => "Cracked wall",
-            Self::Scaffold => "Scaffold wall",
-            Self::OpenScaffold => "Open scaffold",
-            Self::Shelves => "Wall with shelves",
-            Self::Sloped => "Sloped wall",
-        }
+        &self.def().label
     }
     pub fn asset(self) -> &'static str {
-        match self {
-            Self::Plain => "wall",
-            Self::Door => "wall_doorway",
-            Self::DoorScaffold => "wall_doorway_scaffold",
-            Self::WindowOpen => "wall_window_open",
-            Self::WindowClosed => "wall_window_closed",
-            Self::WindowOpenScaffold => "wall_window_open_scaffold",
-            Self::WindowClosedScaffold => "wall_window_closed_scaffold",
-            Self::ArchedWindowOpen => "wall_archedwindow_open",
-            Self::ArchedWindowGated => "wall_archedwindow_gated",
-            Self::ArchedWindowGatedScaffold => "wall_archedwindow_gated_scaffold",
-            Self::Grate => "wall_gated",
-            Self::Pillar => "wall_pillar",
-            Self::Arch => "wall_arched",
-            Self::Broken => "wall_broken",
-            Self::Cracked => "wall_cracked",
-            Self::Scaffold => "wall_scaffold",
-            Self::OpenScaffold => "wall_open_scaffold",
-            Self::Shelves => "wall_shelves",
-            Self::Sloped => "wall_sloped",
-        }
+        &self.def().asset
     }
+    pub fn is_door(self) -> bool {
+        self.def().door
+    }
+}
+
+/// The style named `id` in the installed pack; panics on an unknown id.
+#[cfg(test)]
+pub fn style(id: &str) -> WallStyle {
+    WallStyle::named(id).unwrap_or_else(|| panic!("unknown wall style {id}"))
 }
 
 pub type WallOverrides = BTreeMap<Edge, WallStyle>;
 
 pub fn set_style(overrides: &mut WallOverrides, edge: Edge, style: WallStyle) -> bool {
-    if style == WallStyle::Plain {
+    if style == WallStyle::PLAIN {
         overrides.remove(&edge).is_some()
     } else if overrides.get(&edge) == Some(&style) {
         false
@@ -128,12 +89,18 @@ pub fn pick_edge(
 }
 
 pub fn edge_distance(origin: Vec3, direction: Vec3, edge: Edge) -> Option<f32> {
+    let pack = crate::pack::get();
+    let (along, up, depth) = (
+        pack.half_tile(),
+        pack.walls.height / 2.,
+        pack.walls.pick_half_depth,
+    );
     let half = if edge.axis == 0 {
-        Vec3::new(2., 2., 0.55)
+        Vec3::new(along, up, depth)
     } else {
-        Vec3::new(0.55, 2., 2.)
+        Vec3::new(depth, up, along)
     };
-    let center = edge.center() + Vec3::Y * 2.;
+    let center = edge.center() + Vec3::Y * up;
     ray_box(origin, direction, center - half, center + half)
 }
 

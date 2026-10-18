@@ -15,9 +15,11 @@ use std::{
 
 const CONVENTIONS: &str = "\
 Coordinates:
-  Cells are integer [X Z] tiles of 4 world units on the current floor. Cell (x, z)
-  is centred at world (4x, y, 4z). Floors are 4 units apart: --height 0, 4, 8...
-  or `height --level N`. Prop positions are world units (floats) on the floor.
+  Cells are integer [X Z] tiles of tile_size world units on the current floor.
+  Cell (x, z) is centred at world (tile_size*x, y, tile_size*z). Floors are
+  floor_step units apart: --height 0, floor_step, 2*floor_step... or
+  `height --level N`. Prop positions are world units (floats) on the floor.
+  tile_size and floor_step come from the asset pack; see `dungeon-cli catalog`.
   Sides: 0/north = -Z, 1/east = +X, 2/south = +Z, 3/west = -X.
   Rotations are quarter turns 0-3 (90, 180, 270 also accepted).
 
@@ -40,7 +42,7 @@ struct Cli {
         default_value = "http://127.0.0.1:15702"
     )]
     url: String,
-    /// Floor elevation (multiple of 4) for cell arguments; defaults to the editor's current floor
+    /// Floor elevation (multiple of floor_step, see `dungeon-cli catalog`) for cell arguments; defaults to the editor's current floor
     #[arg(long, global = true)]
     height: Option<i32>,
     /// Print results as a single line of JSON
@@ -75,14 +77,14 @@ enum Command {
         #[command(subcommand)]
         action: SpawnCmd,
     },
-    /// Paint a floor type onto room cells (Stone, Dirt, Wood, Dark wood, Grate, Open grate, Spikes)
+    /// Paint a floor style onto room cells (see `dungeon-cli catalog`; e.g. Dirt in the bundled KayKit pack)
     Floor {
         /// Floor style name or index
         style: String,
         #[command(flatten)]
         rect: Rect,
     },
-    /// Replace one wall section with a style (Door, Open window, Grate, Arch, ...)
+    /// Replace one wall section with a style (see `dungeon-cli catalog`; e.g. Door in the bundled KayKit pack)
     Wall {
         /// Cell x next to the wall
         x: i32,
@@ -106,7 +108,7 @@ enum Command {
     },
     /// Switch the floor being edited, like the 1-9 keys
     Height {
-        /// Elevation in world units (multiple of 4)
+        /// Elevation in world units (multiple of floor_step, see `dungeon-cli catalog`)
         height: Option<i32>,
         /// Floor number 1-9 instead of an elevation
         #[arg(long, conflicts_with = "height")]
@@ -251,7 +253,7 @@ enum SpawnCmd {
 enum PropCmd {
     /// Place a new prop at a world position on the current floor
     Place {
-        /// Prop kind, e.g. chest, barrel_large, table_medium (see catalog)
+        /// Prop kind name or index (see `dungeon-cli catalog`; e.g. chest in the bundled KayKit pack)
         kind: String,
         x: f32,
         z: f32,

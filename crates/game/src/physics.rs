@@ -1,6 +1,7 @@
 //! Box3D static collision and capsule movement, following the mover used by speedrun.
 use crate::{
-    Placement, Snapshot, project_root,
+    Placement, Role, Snapshot,
+    pack::{Pack, Ramp},
     rooms::{self, Edge},
 };
 use bevy::prelude::*;
@@ -8,6 +9,7 @@ use box3d::{BodyDef, CollisionPlane, MoverCapsule, QueryFilter, ShapeDef};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    path::Path,
 };
 
 pub const EYE_HEIGHT: f32 = 1.55;
@@ -71,19 +73,23 @@ impl CollisionWorld {
     pub fn from_level(level: &Snapshot, open_doors: &BTreeSet<Edge>) -> Result<Self, String> {
         let mut scene = Self::default();
         let mut cache = BTreeMap::<String, Vec<Part>>::new();
+        let pack = crate::pack::get();
         for placement in crate::props::placements(level) {
-            if placement.asset == "stairs_narrow" {
-                scene.add_stair_ramp(&placement)?;
+            if let (Role::Stair, Some(ramp)) = (placement.role, &pack.stairs.ramp) {
+                scene.add_stair_ramp(&placement, ramp)?;
                 continue;
             }
             if !cache.contains_key(&placement.asset) {
-                cache.insert(placement.asset.clone(), read_model(&placement.asset)?);
+                cache.insert(
+                    placement.asset.clone(),
+                    read_model(pack, &pack.model_file(&placement.asset))?,
+                );
             }
             let root = placement_transform(&placement);
             let door_open = door_edge(&placement).is_some_and(|e| open_doors.contains(&e));
             for part in &cache[&placement.asset] {
                 let local = if part.door_leaf && door_open {
-                    part.transform * Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2)
+                    part.transform * Mat4::from_rotation_y(pack.door_open_angle())
                 } else {
                     part.transform
                 };
@@ -116,20 +122,26 @@ impl CollisionWorld {
         Ok(start + delta * fraction + Vec3::Y * 0.02)
     }
 
-    fn add_stair_ramp(&mut self, placement: &Placement) -> Result<(), String> {
+    fn add_stair_ramp(&mut self, placement: &Placement, r: &Ramp) -> Result<(), String> {
+        let grid = &crate::pack::get().grid;
+        let (rise, run) = (grid.floor_step as f32, grid.tile);
         let matrix = placement_transform(placement);
         // Continuous tread surface between landings, plus sloping side rails.
-        for (left, right, rail) in [(-1.15, 1.15, false), (-2., -1.15, true), (1.15, 2., true)] {
-            let lift = if rail { 1.1 } else { 0.05 };
+        for (left, right, rail) in [
+            (-r.tread_half_width, r.tread_half_width, false),
+            (-r.half_width, -r.tread_half_width, true),
+            (r.tread_half_width, r.half_width, true),
+        ] {
+            let lift = if rail { r.rail_lift } else { r.tread_lift };
             let points = [
-                Vec3::new(left, 4. + lift, 0.),
-                Vec3::new(right, 4. + lift, 0.),
-                Vec3::new(left, lift, 4.),
-                Vec3::new(right, lift, 4.),
-                Vec3::new(left, -0.1, 0.),
-                Vec3::new(right, -0.1, 0.),
-                Vec3::new(left, -0.1, 4.),
-                Vec3::new(right, -0.1, 4.),
+                Vec3::new(left, rise + lift, 0.),
+                Vec3::new(right, rise + lift, 0.),
+                Vec3::new(left, lift, run),
+                Vec3::new(right, lift, run),
+                Vec3::new(left, r.bottom, 0.),
+                Vec3::new(right, r.bottom, 0.),
+                Vec3::new(left, r.bottom, run),
+                Vec3::new(right, r.bottom, run),
             ];
             let indices = [
                 0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2,
@@ -149,44 +161,55 @@ fn placement_transform(p: &Placement) -> Mat4 {
 }
 
 pub fn door_edge(p: &Placement) -> Option<Edge> {
-    if p.asset != "wall_doorway" && p.asset != "wall_doorway_scaffold" {
-        return None;
+    match p.role {
+        Role::WallSection { edge, style } if style.is_door() => Some(edge),
+        _ => None,
     }
-    let axis = p.rotation % 2;
-    Some(Edge {
-        vertex: rooms::Cell([
-            ((p.position[0] + if axis == 1 { 2. } else { 0. }) / 4.).round() as i32,
-            p.position[1] as i32,
-            ((p.position[2] + if axis == 0 { 2. } else { 0. }) / 4.).round() as i32,
-        ]),
-        axis,
-    })
 }
 
-fn read_model(asset: &str) -> Result<Vec<Part>, String> {
-    let root = project_root().join("dungeon_pack/Assets/gltf");
-    let file = gltf::Gltf::open(root.join(format!("{asset}.gltf")))
-        .map_err(|e| format!("Cannot load {asset}: {e}"))?;
+/// Reads the triangle meshes of `pack`'s glTF scene in the model at `path`,
+/// marking door leaves by `pack`'s leaf suffix.
+fn read_model(pack: &Pack, path: &Path) -> Result<Vec<Part>, String> {
+    let root = path.parent().unwrap_or(Path::new("."));
+    let file =
+        gltf::Gltf::open(path).map_err(|e| format!("Cannot load {}: {e}", path.display()))?;
     let buffers: Vec<Vec<u8>> = file
         .buffers()
         .map(|buffer| match buffer.source() {
-            gltf::buffer::Source::Uri(uri) => fs::read(root.join(uri)).map_err(|e| e.to_string()),
+            gltf::buffer::Source::Uri(uri) if uri.starts_with("data:") => Err(format!(
+                "{}: embedded data: URI buffers are not supported",
+                path.display()
+            )),
+            gltf::buffer::Source::Uri(uri) => fs::read(root.join(uri))
+                .map_err(|e| format!("{}: cannot read buffer {uri}: {e}", path.display())),
             gltf::buffer::Source::Bin => {
                 file.blob.clone().ok_or("Missing binary glTF buffer".into())
             }
         })
         .collect::<Result<_, _>>()?;
     let mut parts = vec![];
-    for node in file.scenes().next().ok_or("Model has no scene")?.nodes() {
-        read_node(node, Mat4::IDENTITY, &buffers, &mut parts)?;
+    for node in file
+        .scenes()
+        .nth(pack.models.scene)
+        .ok_or_else(|| {
+            format!(
+                "{}: model has no scene {}",
+                path.display(),
+                pack.models.scene
+            )
+        })?
+        .nodes()
+    {
+        read_node(pack, node, Mat4::IDENTITY, &buffers, &mut parts)?;
     }
     Ok(parts)
 }
 
-pub fn model_bounds(asset: &str) -> Result<(Vec3, Vec3), String> {
+/// Bounds of the model at `path`, read the way `pack` reads its models.
+pub fn model_bounds(pack: &Pack, path: &Path) -> Result<(Vec3, Vec3), String> {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for part in read_model(asset)? {
+    for part in read_model(pack, path)? {
         for vertex in part.vertices {
             let p = part.transform.transform_point3(vertex);
             min = min.min(p);
@@ -197,6 +220,7 @@ pub fn model_bounds(asset: &str) -> Result<(Vec3, Vec3), String> {
 }
 
 fn read_node(
+    pack: &Pack,
     node: gltf::Node,
     parent: Mat4,
     buffers: &[Vec<u8>],
@@ -222,12 +246,12 @@ fn read_node(
                 vertices,
                 indices,
                 transform,
-                door_leaf: node.name().is_some_and(|name| name.ends_with("_door")),
+                door_leaf: node.name().is_some_and(|name| pack.is_door_leaf(name)),
             });
         }
     }
     for child in node.children() {
-        read_node(child, transform, buffers, parts)?;
+        read_node(pack, child, transform, buffers, parts)?;
     }
     Ok(())
 }
@@ -344,7 +368,7 @@ mod tests {
     use super::*;
     use crate::{
         rooms::{Cell, Stair},
-        walls::WallStyle,
+        walls,
     };
     fn level() -> Snapshot {
         Snapshot {
@@ -434,7 +458,7 @@ mod tests {
         rooms::edit_room(&mut level.rooms, &mut level.regions, a, a, false).unwrap();
         rooms::edit_room(&mut level.rooms, &mut level.regions, b, b, false).unwrap();
         let door = Edge::side(a, 1);
-        level.walls.insert(door, WallStyle::Door);
+        level.walls.insert(door, walls::style("Door"));
         let closed = CollisionWorld::from_level(&level, &BTreeSet::new()).unwrap();
         let mut player = Character::at(Vec3::new(0., 0.15, 0.));
         for _ in 0..100 {
@@ -446,5 +470,37 @@ mod tests {
             player.step(&open, Vec3::X * 4.5, false, 1. / 60.);
         }
         assert!(player.feet.x > 3.5, "{player:?}");
+    }
+    #[test]
+    fn door_role_only_for_door_styles() {
+        let mut level = level();
+        let a = Cell([0, 0, 0]);
+        rooms::edit_room(&mut level.rooms, &mut level.regions, a, a, false).unwrap();
+        let (door, scaffold, window) = (Edge::side(a, 0), Edge::side(a, 1), Edge::side(a, 2));
+        level.walls.insert(door, walls::style("Door"));
+        level.walls.insert(scaffold, walls::style("DoorScaffold"));
+        level.walls.insert(window, walls::style("WindowOpen"));
+        level.props.push(crate::props::Prop {
+            kind: 0,
+            position: [0., 0., 0.],
+            rotation: 0,
+        });
+        let placements = crate::props::placements(&level);
+        let doors: BTreeSet<_> = placements.iter().filter_map(door_edge).collect();
+        assert_eq!(doors, BTreeSet::from([door, scaffold]));
+        let section = |edge| {
+            placements
+                .iter()
+                .find(|p| matches!(p.role, Role::WallSection { edge: e, .. } if e == edge))
+                .unwrap()
+        };
+        assert_eq!(door_edge(section(window)), None);
+        for p in &placements {
+            if matches!(p.role, Role::Junction | Role::Prop(_) | Role::Floor) {
+                assert_eq!(door_edge(p), None, "{p:?}");
+            }
+        }
+        assert!(placements.iter().any(|p| p.role == Role::Prop(0)));
+        assert!(placements.iter().any(|p| p.role == Role::Junction));
     }
 }

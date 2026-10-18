@@ -4,13 +4,13 @@ use crate::*;
 pub(crate) struct Picker(usize);
 const HEADER: usize = usize::MAX;
 pub fn height() -> f32 {
-    48. + floors::STYLES.len() as f32 * 28.
+    48. + floors::styles().len() as f32 * 28.
 }
 pub fn top(editor: &Editor, selection: FloorSelection) -> f32 {
     FLOOR_ACTION_TOP + visible_floor_actions(editor, selection).len() as f32 * 36. + 16.
 }
 pub fn setup(mut commands: Commands, panel: Single<Entity, With<FloorPanelBackground>>) {
-    for row in (0..floors::STYLES.len()).chain([HEADER]) {
+    for row in (0..floors::styles().len()).chain([HEADER]) {
         commands.spawn((
             ChildOf(*panel),
             Picker(row),
@@ -30,7 +30,7 @@ pub fn click(editor: &mut Editor, tool: &mut RoomTool, cursor: Vec2) -> bool {
         return false;
     };
     let y = cursor.y - top(editor, selection);
-    if (32. ..32. + floors::STYLES.len() as f32 * 28.).contains(&y) {
+    if (32. ..32. + floors::styles().len() as f32 * 28.).contains(&y) {
         let changed = editor.paint_floor(selection, ((y - 32.) / 28.) as usize);
         if changed {
             tool.cancel_props();
@@ -59,7 +59,7 @@ pub fn update(
             node.top = px(base);
             continue;
         }
-        let style = &floors::STYLES[row.0];
+        let style = &floors::styles()[row.0];
         let selected = selection
             .cells()
             .unwrap()

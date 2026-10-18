@@ -1,45 +1,16 @@
 //! Store floor intent per cell; generate native-sized models from room topology.
 use crate::{
-    FloorSelection, Placement, Snapshot,
+    FloorSelection, Placement, Role, Snapshot,
+    pack::{self, FloorRecipe, FloorStyleDef, Pack},
     rooms::{self, Cell, Stair},
 };
 use bevy::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub struct Style {
-    pub label: &'static str,
-    pub safe_spawn: bool,
+/// Floor styles of the installed pack, in editor order. Index 0 is the default.
+pub fn styles() -> &'static [FloorStyleDef] {
+    &pack::get().floors.styles
 }
-pub const STYLES: &[Style] = &[
-    Style {
-        label: "Stone",
-        safe_spawn: true,
-    },
-    Style {
-        label: "Dirt",
-        safe_spawn: true,
-    },
-    Style {
-        label: "Wood",
-        safe_spawn: true,
-    },
-    Style {
-        label: "Dark wood",
-        safe_spawn: true,
-    },
-    Style {
-        label: "Grate",
-        safe_spawn: true,
-    },
-    Style {
-        label: "Open grate",
-        safe_spawn: false,
-    },
-    Style {
-        label: "Spikes",
-        safe_spawn: false,
-    },
-];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Patch {
     pub style: usize,
@@ -61,7 +32,7 @@ pub fn paint(
     selection: FloorSelection,
     style: usize,
 ) -> Result<Overrides, &'static str> {
-    if style >= STYLES.len() || !eligible(level, selection) {
+    if style >= styles().len() || !eligible(level, selection) {
         return Err("Select room floor cells without stairs");
     }
     let mut next = level.floors.clone();
@@ -83,7 +54,7 @@ pub fn at(floors: &Overrides, cell: Cell) -> Option<(Cell, Patch)> {
     floors.get(&cell).copied().map(|p| (cell, p))
 }
 pub fn safe_spawn(floors: &Overrides, cell: Cell) -> bool {
-    STYLES[kind(floors, cell)].safe_spawn
+    styles()[kind(floors, cell)].safe_spawn
 }
 fn kind(floors: &Overrides, cell: Cell) -> usize {
     floors.get(&cell).map_or(0, |p| p.style)
@@ -103,11 +74,23 @@ fn emit(out: &mut Vec<Placement>, asset: &str, position: Vec3, rotation: u8) {
         asset: asset.into(),
         position: position.to_array(),
         rotation,
+        role: Role::Floor,
+        floor: position.y,
     });
 }
 pub fn placements(level: &Snapshot) -> Vec<Placement> {
-    let mut out = rooms::placements(&level.rooms, &level.walls, &level.stairs, &level.regions);
-    out.retain(|p| p.asset != "floor_tile_large");
+    placements_with(pack::get(), level)
+}
+/// [`placements`] with the floor recipes and models of `pack`. Geometry still
+/// follows the installed global pack's grid.
+pub(crate) fn placements_with(pack: &Pack, level: &Snapshot) -> Vec<Placement> {
+    let mut out = rooms::placements_with(
+        pack,
+        &level.rooms,
+        &level.walls,
+        &level.stairs,
+        &level.regions,
+    );
     let openings: BTreeSet<_> = level.stairs.iter().map(|s| s.opening()).collect();
     let mut remaining: BTreeSet<_> = level.rooms.difference(&openings).copied().collect();
     let owners: BTreeMap<_, _> = level
@@ -120,85 +103,81 @@ pub fn placements(level: &Snapshot) -> Vec<Placement> {
         let style = kind(&level.floors, cell);
         let h = seed(cell);
         let center = cell.center();
-        let rotation = (h % 4) as u8;
+        let turn = |rotate: bool, v: u32| if rotate { (v % 4) as u8 } else { 0 };
         if level.stairs.iter().any(|s| s.base == cell) {
-            emit(&mut out, "floor_tile_large", center, 0);
+            emit(&mut out, &pack.stairs.under_floor, center, 0);
             continue;
         }
-        match style {
-            4 | 5 => {
+        match &pack.floors.styles[style].recipe {
+            FloorRecipe::Single { asset, rotate } => {
+                emit(&mut out, asset, center, turn(*rotate, h));
+            }
+            FloorRecipe::Block {
+                block,
+                cells,
+                single,
+            } => {
                 let [x, y, z] = cell.0;
-                let block = [
-                    Cell([x, y, z + 1]),
-                    Cell([x + 1, y, z]),
-                    Cell([x + 1, y, z + 1]),
-                ];
-                // Wide grate sections never span material boundaries, rooms, or stair openings.
-                let fits = block.iter().all(|c| {
+                let n = *cells as i32;
+                let square: Vec<_> = (0..n)
+                    .flat_map(|i| (0..n).map(move |j| (i, j)))
+                    .filter(|&ij| ij != (0, 0))
+                    .map(|(i, j)| Cell([x + i, y, z + j]))
+                    .collect();
+                // Block sections never span material boundaries, rooms, or stair openings.
+                let fits = square.iter().all(|c| {
                     remaining.contains(c)
                         && kind(&level.floors, *c) == style
                         && owners.get(c) == owners.get(&cell)
                 });
-                let open = if style == 5 { "_open" } else { "" };
                 if fits {
-                    for c in block {
-                        remaining.remove(&c);
+                    for c in &square {
+                        remaining.remove(c);
                     }
-                    emit(
-                        &mut out,
-                        &format!("floor_tile_extralarge_grates{open}"),
-                        center + Vec3::new(2., 0., 2.),
-                        0,
-                    );
+                    let o = (cells - 1) as f32 * pack.half_tile();
+                    emit(&mut out, block, center + Vec3::new(o, 0., o), 0);
                 } else {
-                    emit(&mut out, &format!("floor_tile_big_grate{open}"), center, 0);
+                    emit(&mut out, single, center, 0);
                 }
             }
-            6 => emit(&mut out, "floor_tile_big_spikes", center, rotation),
-            _ => {
-                // Larger slabs mix with 2m pieces; all options completely cover their cell.
-                if h.is_multiple_of(3) {
-                    let asset = match style {
-                        1 => "floor_dirt_large",
-                        2 => "floor_wood_large",
-                        3 => "floor_wood_large_dark",
-                        _ => "floor_tile_large",
-                    };
-                    emit(
-                        &mut out,
-                        asset,
-                        center,
-                        if style >= 2 { 0 } else { rotation },
-                    );
+            FloorRecipe::Mixed {
+                large,
+                large_every,
+                subdivide,
+                rotate,
+                small,
+                small_modulo,
+                small_fallback,
+            } => {
+                // Larger slabs mix with smaller pieces; all options completely cover their cell.
+                if h.is_multiple_of(*large_every) {
+                    emit(&mut out, large, center, turn(*rotate, h));
                 } else {
-                    for (i, (x, z)) in [(-1., -1.), (-1., 1.), (1., -1.), (1., 1.)]
-                        .into_iter()
-                        .enumerate()
-                    {
+                    let n = *subdivide;
+                    let step = pack.grid.tile / n as f32;
+                    let half = pack.grid.tile / 2.;
+                    let offsets = (0..n).flat_map(|a| {
+                        (0..n).map(move |b| {
+                            (
+                                (a as f32 + 0.5) * step - half,
+                                (b as f32 + 0.5) * step - half,
+                            )
+                        })
+                    });
+                    let modulo = small_modulo.unwrap_or(small.len() as u32);
+                    for (i, (ox, oz)) in offsets.enumerate() {
                         let variant = h.wrapping_add((i as u32).wrapping_mul(0x9e3779b9));
-                        let asset = match style {
-                            1 => [
-                                "floor_dirt_small_A",
-                                "floor_dirt_small_B",
-                                "floor_dirt_small_C",
-                                "floor_dirt_small_D",
-                                "floor_dirt_small_weeds",
-                            ][(variant % 5) as usize],
-                            2 => "floor_wood_small",
-                            3 => "floor_wood_small_dark",
-                            _ => match variant % 12 {
-                                0 => "floor_tile_small_broken_A",
-                                1 => "floor_tile_small_broken_B",
-                                2 => "floor_tile_small_weeds_A",
-                                3 => "floor_tile_small_weeds_B",
-                                _ => "floor_tile_small",
-                            },
-                        };
+                        let asset = small
+                            .get((variant % modulo) as usize)
+                            .or(small_fallback.as_ref())
+                            .expect(
+                                "validated: modulo is non-zero and indexes small or has a fallback",
+                            );
                         emit(
                             &mut out,
                             asset,
-                            center + Vec3::new(x, 0., z),
-                            if style >= 2 { 0 } else { (variant % 4) as u8 },
+                            center + Vec3::new(ox, 0., oz),
+                            turn(*rotate, variant),
                         );
                     }
                 }
@@ -235,9 +214,10 @@ mod tests {
     fn floor_objects(level: &Snapshot) -> Vec<Placement> {
         placements(level)
             .into_iter()
-            .filter(|p| p.asset.starts_with("floor_"))
+            .filter(|p| p.role == Role::Floor)
             .collect()
     }
+    // The asset-name assertions below are tests of the bundled KayKit manifest.
     #[test]
     fn types_choose_repeatable_variants_and_keep_room_boundaries_and_undo() {
         let mut e = editor();
@@ -320,23 +300,56 @@ mod tests {
         let mut e = editor();
         let sel = selection(2, 2);
         e.apply_floor_action(sel, FloorAction::Create);
-        for (style, definition) in STYLES.iter().enumerate() {
+        let pack = pack::get();
+        let tile = pack.grid.tile;
+        for (style, definition) in styles().iter().enumerate() {
             e.paint_floor(sel, style);
             let objects = floor_objects(&e.snapshot());
-            let area: usize = objects
+            // Each piece covers the footprint its recipe gives it.
+            let area: f32 = objects
                 .iter()
-                .map(|p| {
-                    if p.asset.contains("extralarge") {
-                        64
-                    } else if p.asset.contains("small") {
-                        4
-                    } else {
-                        16
+                .map(|p| match &definition.recipe {
+                    FloorRecipe::Mixed {
+                        large,
+                        subdivide,
+                        small,
+                        small_fallback,
+                        ..
+                    } => {
+                        if p.asset == *large {
+                            tile * tile
+                        } else {
+                            assert!(
+                                small.contains(&p.asset)
+                                    || small_fallback.as_ref() == Some(&p.asset),
+                                "{} is not in {}",
+                                p.asset,
+                                definition.label
+                            );
+                            (tile / *subdivide as f32).powi(2)
+                        }
+                    }
+                    FloorRecipe::Block {
+                        block,
+                        cells,
+                        single,
+                    } => {
+                        if p.asset == *block {
+                            (*cells as f32 * tile).powi(2)
+                        } else {
+                            assert_eq!(p.asset, *single);
+                            tile * tile
+                        }
+                    }
+                    FloorRecipe::Single { asset, .. } => {
+                        assert_eq!(p.asset, *asset);
+                        tile * tile
                     }
                 })
                 .sum();
             assert_eq!(
-                area, 144,
+                area,
+                9. * tile * tile,
                 "incorrect native coverage for {}",
                 definition.label
             );
@@ -374,5 +387,40 @@ mod tests {
         let snapshot = e.undo.pop().unwrap();
         e.restore(snapshot);
         assert_eq!(e.spawn, Some(sel.start));
+    }
+
+    #[test]
+    fn fixture_recipe_drives_floor_assets() {
+        let text = std::fs::read_to_string(pack::default_path()).unwrap();
+        let start = text.find("    floors: (").unwrap();
+        let fixture = format!(
+            "{}{}",
+            &text[..start],
+            r#"    floors: (styles: [
+        (label: "Stone", safe_spawn: true, recipe: Mixed(
+            large: "floor_tile_large", large_every: 3, subdivide: 2, rotate: true,
+            small: ["floor_tile_small"])),
+        (label: "Fixture", safe_spawn: true,
+            recipe: Single(asset: "fixture_floor", rotate: false)),
+    ]),
+)
+"#
+        );
+        let fixture = Pack::parse(&fixture, std::path::PathBuf::new()).unwrap();
+        assert_eq!(fixture.floors.styles.len(), 2);
+        let mut e = editor();
+        let sel = selection(2, 1);
+        e.apply_floor_action(sel, FloorAction::Create);
+        assert!(e.paint_floor(sel, 1));
+        let floors: Vec<_> = placements_with(&fixture, &e.snapshot())
+            .into_iter()
+            .filter(|p| p.role == Role::Floor)
+            .collect();
+        assert_eq!(floors.len(), 6);
+        assert!(
+            floors
+                .iter()
+                .all(|p| p.asset == "fixture_floor" && p.rotation == 0)
+        );
     }
 }

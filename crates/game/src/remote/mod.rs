@@ -39,6 +39,8 @@ pub struct Options {
     pub headless: bool,
     pub size: UVec2,
     pub port: Option<u16>,
+    /// Asset pack manifest to load instead of `DUNGEON_PACK` or the bundled pack.
+    pub pack: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -47,17 +49,21 @@ impl Default for Options {
             headless: false,
             size: UVec2::new(1440, 960),
             port: Some(bevy::remote::http::DEFAULT_PORT),
+            pack: None,
         }
     }
 }
 
 impl Options {
     pub const USAGE: &str = "Usage: game [--headless] [--size WxH] [--port N] [--no-remote]
+            [--pack FILE]
 
   --headless    Run without a window; the editor renders to an offscreen image.
   --size WxH    Window or offscreen resolution (default 1440x960).
   --port N      Bevy Remote Protocol port (default 15702).
-  --no-remote   Do not start the remote protocol server.";
+  --no-remote   Do not start the remote protocol server.
+  --pack FILE   Asset pack manifest (default: $DUNGEON_PACK, else the bundled
+                dungeon_pack/pack.ron).";
 
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self::default();
@@ -79,6 +85,10 @@ impl Options {
                 "--port" => {
                     let value = args.next().ok_or("--port needs a number")?;
                     options.port = Some(value.parse().map_err(|_| "--port needs a number")?);
+                }
+                "--pack" => {
+                    let value = args.next().ok_or("--pack needs a manifest path")?;
+                    options.pack = Some(PathBuf::from(value));
                 }
                 "--help" | "-h" => return Err(Self::USAGE.into()),
                 other => return Err(format!("Unknown argument {other}\n{}", Self::USAGE)),
@@ -108,6 +118,7 @@ impl Plugin for RemoteControlPlugin {
             headless,
             size,
             port,
+            pack: _,
         } = self.0.clone();
         app.insert_resource(Mode {
             headless,
@@ -511,14 +522,7 @@ pub(crate) fn internal(message: impl Into<String>) -> BrpError {
     }
 }
 
-/// Lower-case alphanumerics only, so "Door / scaffold", "door_scaffold" and
-/// "DoorScaffold" all compare equal.
-pub(crate) fn normalize(text: &str) -> String {
-    text.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
+pub(crate) use crate::pack::normalize;
 
 pub(crate) fn f32_param(p: &Value, key: &str) -> Result<Option<f32>, BrpError> {
     match p.get(key) {
@@ -576,6 +580,11 @@ mod tests {
         assert_eq!(Options::parse(args("--no-remote")).unwrap().port, None);
         assert!(Options::parse(args("--size 0x10")).is_err());
         assert!(Options::parse(args("--bogus")).is_err());
+        assert_eq!(
+            Options::parse(args("--pack x.ron")).unwrap().pack,
+            Some(PathBuf::from("x.ron"))
+        );
+        assert!(Options::parse(args("--pack")).is_err());
     }
 
     #[test]

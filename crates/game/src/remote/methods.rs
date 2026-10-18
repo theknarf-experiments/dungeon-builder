@@ -62,8 +62,16 @@ fn cell_json(cell: Cell) -> Value {
     json!(cell.0)
 }
 
+/// Style reported for an open door: the style the level gives its edge.
+fn door_json(editor: &Editor, edge: Edge) -> Value {
+    edge_json(
+        edge,
+        editor.walls.get(&edge).copied().unwrap_or(WallStyle::PLAIN),
+    )
+}
+
 fn style_name(style: WallStyle) -> String {
-    format!("{style:?}")
+    style.id().to_string()
 }
 
 /// Every wall edge is reported both as its canonical vertex/axis and as the
@@ -91,11 +99,11 @@ fn stair_json(stair: &Stair) -> Value {
 }
 
 fn prop_json(index: Option<usize>, prop: &Prop) -> Value {
-    let (asset, label) = props::TYPES[prop.kind];
+    let def = &props::types()[prop.kind];
     json!({
         "index": index,
-        "kind": asset,
-        "label": label,
+        "kind": def.id,
+        "label": def.label,
         "position": prop.position,
         "rotation": prop.rotation,
         "bounds": prop.bounds().map(|(min, max)| json!({ "min": min.to_array(), "max": max.to_array() })),
@@ -123,11 +131,11 @@ fn level_json(editor: &Editor) -> Value {
         "floors": editor
             .floors
             .iter()
-            .map(|(cell, patch)| json!({ "cell": cell_json(*cell), "style": floors::STYLES[patch.style].label }))
+            .map(|(cell, patch)| json!({ "cell": cell_json(*cell), "style": floors::styles()[patch.style].label }))
             .collect::<Vec<_>>(),
         "walls": edges
             .iter()
-            .map(|e| edge_json(*e, editor.walls.get(e).copied().unwrap_or(WallStyle::Plain)))
+            .map(|e| edge_json(*e, editor.walls.get(e).copied().unwrap_or(WallStyle::PLAIN)))
             .collect::<Vec<_>>(),
         "props": editor
             .props
@@ -142,13 +150,13 @@ fn tool_json(tool: &RoomTool, editor: &Editor) -> Value {
     json!({
         "floor": tool.selected_floor.map(selection_json),
         "wall": tool.selected_wall.map(|e| {
-            edge_json(e, editor.walls.get(&e).copied().unwrap_or(WallStyle::Plain))
+            edge_json(e, editor.walls.get(&e).copied().unwrap_or(WallStyle::PLAIN))
         }),
         "hovered_wall": tool.hovered_wall.map(|e| {
-            edge_json(e, editor.walls.get(&e).copied().unwrap_or(WallStyle::Plain))
+            edge_json(e, editor.walls.get(&e).copied().unwrap_or(WallStyle::PLAIN))
         }),
         "prop": tool.selected_prop,
-        "placing": tool.placing_prop.map(|k| props::TYPES[k].0),
+        "placing": tool.placing_prop.map(|k| props::types()[k].id.as_str()),
         "placing_rotation": tool.prop_rotation,
         "moving": tool.moving_prop,
         "preview": tool.prop_preview.as_ref().map(|p| prop_json(None, p)),
@@ -163,7 +171,7 @@ fn view_json(view: &View) -> Value {
     json!({ "target": view.target.to_array(), "yaw": view.yaw, "distance": view.distance })
 }
 
-fn play_json(play: &Playtest) -> Value {
+fn play_json(editor: &Editor, play: &Playtest) -> Value {
     json!({
         "active": play.active,
         "feet": play.character.feet.to_array(),
@@ -172,7 +180,7 @@ fn play_json(play: &Playtest) -> Value {
         "open_doors": play
             .open_doors
             .iter()
-            .map(|e| edge_json(*e, WallStyle::Door))
+            .map(|e| door_json(editor, *e))
             .collect::<Vec<_>>(),
         "notice": play.notice,
     })
@@ -274,11 +282,24 @@ fn required_cell(p: &Value, key: &str, height: i32) -> Result<Cell, BrpError> {
     cell_param(p, key, height)?.ok_or_else(|| invalid(format!("{key} is required")))
 }
 
+/// Height between floors, from the installed pack.
+fn floor_step() -> i32 {
+    crate::pack::get().grid.floor_step
+}
+
+/// Whether `h` is the elevation of a floor.
+fn valid_height(h: i32) -> bool {
+    h.rem_euclid(floor_step()) == 0
+}
+
 /// Default floor for 2-component cells: an explicit `height`, else the editor's.
 fn height_param(p: &Value, editor: &Editor) -> Result<i32, BrpError> {
     let height = i32_param(p, "height")?.unwrap_or(editor.height);
-    if height.rem_euclid(4) != 0 {
-        return Err(invalid("height must be a multiple of 4"));
+    if !valid_height(height) {
+        return Err(invalid(format!(
+            "height must be a multiple of {}",
+            floor_step()
+        )));
     }
     Ok(height)
 }
@@ -393,28 +414,40 @@ fn direction_param(p: &Value) -> Result<Option<u8>, BrpError> {
 
 fn wall_style_value(v: &Value) -> Result<WallStyle, BrpError> {
     if let Some(i) = v.as_u64() {
-        return WallStyle::ALL
-            .get(i as usize)
-            .copied()
-            .ok_or_else(|| invalid("wall style index out of range"));
+        return WallStyle::get(i as usize).ok_or_else(|| invalid("wall style index out of range"));
     }
     let name = v
         .as_str()
         .ok_or_else(|| invalid("style must be a name or index"))?;
+    let styles: Vec<WallStyle> = WallStyle::all().collect();
+    lookup_name(name, &styles, |s| {
+        [style_name(*s), s.label().to_string(), s.asset().to_string()]
+    })
+    .map(|i| styles[i])
+    .ok_or_else(|| invalid(format!("Unknown wall style {name}; see editor.catalog")))
+}
+
+/// Index of the entry named `name`. Each entry's names are its id, then its
+/// aliases. An exact id wins, then a normalized id (pack validation keeps those
+/// unique), then the first entry with a matching normalized alias, so a later
+/// entry's id is never shadowed by an earlier entry's label or model.
+fn lookup_name<T>(name: &str, entries: &[T], names: impl Fn(&T) -> [String; 3]) -> Option<usize> {
+    let names: Vec<_> = entries.iter().map(names).collect();
     let wanted = normalize(name);
-    WallStyle::ALL
-        .into_iter()
-        .find(|s| {
-            normalize(&style_name(*s)) == wanted
-                || normalize(s.label()) == wanted
-                || normalize(s.asset()) == wanted
+    names
+        .iter()
+        .position(|n| n[0] == name)
+        .or_else(|| names.iter().position(|n| normalize(&n[0]) == wanted))
+        .or_else(|| {
+            names
+                .iter()
+                .position(|n| n[1..].iter().any(|alias| normalize(alias) == wanted))
         })
-        .ok_or_else(|| invalid(format!("Unknown wall style {name}; see editor.catalog")))
 }
 
 fn floor_style_value(v: &Value) -> Result<usize, BrpError> {
     if let Some(i) = v.as_u64() {
-        return ((i as usize) < floors::STYLES.len())
+        return ((i as usize) < floors::styles().len())
             .then_some(i as usize)
             .ok_or_else(|| invalid("floor style index out of range"));
     }
@@ -422,26 +455,25 @@ fn floor_style_value(v: &Value) -> Result<usize, BrpError> {
         .as_str()
         .ok_or_else(|| invalid("style must be a name or index"))?;
     let wanted = normalize(name);
-    floors::STYLES
+    floors::styles()
         .iter()
-        .position(|s| normalize(s.label) == wanted)
+        .position(|s| normalize(&s.label) == wanted)
         .ok_or_else(|| invalid(format!("Unknown floor style {name}; see editor.catalog")))
 }
 
 fn prop_kind_value(v: &Value) -> Result<usize, BrpError> {
     if let Some(i) = v.as_u64() {
-        return ((i as usize) < props::TYPES.len())
+        return ((i as usize) < props::types().len())
             .then_some(i as usize)
             .ok_or_else(|| invalid("prop kind index out of range"));
     }
     let name = v
         .as_str()
         .ok_or_else(|| invalid("kind must be a name or index"))?;
-    let wanted = normalize(name);
-    props::TYPES
-        .iter()
-        .position(|(asset, label)| normalize(asset) == wanted || normalize(label) == wanted)
-        .ok_or_else(|| invalid(format!("Unknown prop kind {name}; see editor.catalog")))
+    lookup_name(name, props::types(), |t| {
+        [t.id.clone(), t.label.clone(), t.model().to_string()]
+    })
+    .ok_or_else(|| invalid(format!("Unknown prop kind {name}; see editor.catalog")))
 }
 
 fn required<'a>(p: &'a Value, key: &str) -> Result<&'a Value, BrpError> {
@@ -485,30 +517,34 @@ fn state(
         "editor": level_json(&editor),
         "selection": tool_json(&tool, &editor),
         "view": view_json(&view),
-        "playtest": play_json(&play),
+        "playtest": play_json(&editor, &play),
     }))
 }
 
 fn catalog(_: In<Option<Value>>) -> BrpResult {
+    let (t, s) = (rooms::tile(), floor_step());
     Ok(json!({
-        "tile_size": TILE,
-        "floor_step": 4,
+        "tile_size": t,
+        "floor_step": s,
         "max_cells_per_edit": rooms::MAX_DRAG_CELLS,
-        "coordinates": "Cells are [x, z] integers on the current floor or [x, y, z]; cell [x, y, z] is centred at world (4x, y, 4z). Floors are y = 0, 4, 8, ... Rotation is 0-3 quarter turns about Y.",
+        "coordinates": format!(
+            "Cells are [x, z] integers on the current floor or [x, y, z]; cell [x, y, z] is centred at world ({t}x, y, {t}z). Floors are y = 0, {s}, {}, ... Rotation is 0-3 quarter turns about Y.",
+            s * 2
+        ),
         "sides": { "0": "-Z (north)", "1": "+X (east)", "2": "+Z (south)", "3": "-X (west)" },
-        "props": props::TYPES.iter().enumerate().map(|(i, (asset, label))| {
+        "props": props::types().iter().enumerate().map(|(i, def)| {
             let prop = Prop { kind: i, position: [0., 0., 0.], rotation: 0 };
             json!({
                 "index": i,
-                "kind": asset,
-                "label": label,
+                "kind": def.id,
+                "label": def.label,
                 "size": prop.bounds().map(|(min, max)| (max - min).to_array()),
             })
         }).collect::<Vec<_>>(),
-        "wall_styles": WallStyle::ALL.iter().enumerate().map(|(i, s)| json!({
-            "index": i, "name": style_name(*s), "label": s.label(), "asset": s.asset(),
+        "wall_styles": WallStyle::all().enumerate().map(|(i, s)| json!({
+            "index": i, "name": style_name(s), "label": s.label(), "asset": s.asset(),
         })).collect::<Vec<_>>(),
-        "floor_styles": floors::STYLES.iter().enumerate().map(|(i, s)| json!({
+        "floor_styles": floors::styles().iter().enumerate().map(|(i, s)| json!({
             "index": i, "label": s.label, "safe_spawn": s.safe_spawn,
         })).collect::<Vec<_>>(),
     }))
@@ -744,7 +780,7 @@ fn floor_paint(
     dirty.0 = true;
     done(
         &editor,
-        json!({ "style": floors::STYLES[style].label, "selection": selection_json(selection) }),
+        json!({ "style": floors::styles()[style].label, "selection": selection_json(selection) }),
     )
 }
 
@@ -790,7 +826,7 @@ fn prop_place(
         return Err(rejected("Prop could not be placed"));
     }
     let index = editor.props.len() - 1;
-    editor.status = format!("Placed {}", props::TYPES[prop.kind].1);
+    editor.status = format!("Placed {}", props::types()[prop.kind].label);
     dirty.0 = true;
     done(
         &editor,
@@ -824,7 +860,7 @@ fn reposition(
     if !editor.place_prop(prop.clone(), Some(index)) {
         return Err(rejected("Prop could not be moved"));
     }
-    editor.status = format!("Moved {}", props::TYPES[prop.kind].1);
+    editor.status = format!("Moved {}", props::types()[prop.kind].label);
     settle_tool(tool, editor);
     dirty.0 = true;
     done(
@@ -865,7 +901,7 @@ fn prop_remove(
 ) -> BrpResult {
     let p = params(params_in);
     let index = prop_index(&p, &editor)?;
-    let label = props::TYPES[editor.props[index].kind].1;
+    let label = &props::types()[editor.props[index].kind].label;
     if !editor.remove_prop(index) {
         return Err(rejected("Prop could not be removed"));
     }
@@ -952,21 +988,22 @@ fn height_set(
     let p = params(params_in);
     let height = match (i32_param(&p, "height")?, i32_param(&p, "level")?) {
         (Some(height), _) => height,
-        (None, Some(level)) if (1..=9).contains(&level) => (level - 1) * 4,
+        (None, Some(level)) if (1..=9).contains(&level) => (level - 1) * floor_step(),
         (None, Some(_)) => return Err(invalid("level must be 1-9")),
         (None, None) => return Err(invalid("height or level is required")),
     };
-    if height.rem_euclid(4) != 0 || height.abs() > 2000 {
-        return Err(invalid(
-            "height must be a multiple of 4 within level bounds",
-        ));
+    if !valid_height(height) || height.abs() > 2000 {
+        return Err(invalid(format!(
+            "height must be a multiple of {} within level bounds",
+            floor_step()
+        )));
     }
     editor.height = height;
     tool.drag = None;
     tool.selected_wall = None;
     tool.selected_floor = None;
     tool.cancel_props();
-    Ok(json!({ "height": height, "level": height / 4 + 1 }))
+    Ok(json!({ "height": height, "level": height / floor_step() + 1 }))
 }
 
 fn show_all(
@@ -1003,16 +1040,12 @@ fn select(
         if !rooms::wall_edges(&editor.rooms, &editor.regions, &editor.stairs).contains(&edge) {
             return Err(rejected("No wall at that edge"));
         }
-        let current = editor.walls.get(&edge).copied().unwrap_or(WallStyle::Plain);
+        let current = editor.walls.get(&edge).copied().unwrap_or(WallStyle::PLAIN);
         tool.drag = None;
         tool.selected_floor = None;
         tool.cancel_props();
         tool.selected_wall = Some(edge);
-        tool.wall_page = WallStyle::ALL
-            .iter()
-            .position(|s| *s == current)
-            .unwrap_or(0)
-            / OPTIONS_PER_PAGE;
+        tool.wall_page = current.0 as usize / OPTIONS_PER_PAGE;
     } else if let Some(prop) = p.get("prop").filter(|v| !v.is_null()) {
         let index = prop_index(&json!({ "index": prop }), &editor)?;
         tool.drag = None;
@@ -1095,7 +1128,7 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
     let mut walls = WallOverrides::new();
     for item in list("walls")? {
         let style = wall_style_value(required(&item, "style")?)?;
-        if style != WallStyle::Plain {
+        if style != WallStyle::PLAIN {
             walls.insert(edge_param(&item, 0)?, style);
         }
     }
@@ -1117,7 +1150,7 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
             rotation: rotation_param(&item, "rotation")?.unwrap_or(0),
         };
         props::validate(&level, &prop, None)
-            .map_err(|e| invalid(format!("prop {i} ({}): {e}", props::TYPES[prop.kind].0)))?;
+            .map_err(|e| invalid(format!("prop {i} ({}): {e}", props::types()[prop.kind].id)))?;
         level.props.push(prop);
     }
     if let Some(spawn) = cell_param(v, "spawn", 0)? {
@@ -1148,7 +1181,7 @@ fn level_import(
     let height = i32_param(source, "height")?;
     editor.remember();
     editor.restore(level);
-    if let Some(height) = height.filter(|h| h.rem_euclid(4) == 0 && h.abs() <= 2000) {
+    if let Some(height) = height.filter(|h| valid_height(*h) && h.abs() <= 2000) {
         editor.height = height;
     }
     editor.status = "Level imported".into();
@@ -1251,11 +1284,12 @@ fn play_start(
         &mut cursor,
     )
     .map_err(rejected)?;
-    Ok(play_json(&play))
+    Ok(play_json(&editor, &play))
 }
 
 fn play_stop(
     _: In<Option<Value>>,
+    editor: Res<Editor>,
     mut play: ResMut<Playtest>,
     mut engine: NonSendMut<PhysicsEngine>,
     mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
@@ -1267,11 +1301,11 @@ fn play_stop(
         .single_mut()
         .map_err(|_| internal("No primary window"))?;
     playtest::stop(&mut play, &mut engine, &mut cursor);
-    Ok(play_json(&play))
+    Ok(play_json(&editor, &play))
 }
 
-fn play_state(_: In<Option<Value>>, play: Res<Playtest>) -> BrpResult {
-    Ok(play_json(&play))
+fn play_state(_: In<Option<Value>>, editor: Res<Editor>, play: Res<Playtest>) -> BrpResult {
+    Ok(play_json(&editor, &play))
 }
 
 fn active(play: &Playtest) -> Result<(), BrpError> {
@@ -1283,7 +1317,11 @@ fn active(play: &Playtest) -> Result<(), BrpError> {
 }
 
 /// Set the view direction in radians; `relative: true` adds to the current one.
-fn play_look(In(params_in): In<Option<Value>>, mut play: ResMut<Playtest>) -> BrpResult {
+fn play_look(
+    In(params_in): In<Option<Value>>,
+    editor: Res<Editor>,
+    mut play: ResMut<Playtest>,
+) -> BrpResult {
     active(&play)?;
     let p = params(params_in);
     let relative = p.get("relative").and_then(Value::as_bool).unwrap_or(false);
@@ -1293,7 +1331,7 @@ fn play_look(In(params_in): In<Option<Value>>, mut play: ResMut<Playtest>) -> Br
     if let Some(pitch) = f32_param(&p, "pitch")? {
         play.pitch = if relative { play.pitch + pitch } else { pitch }.clamp(-1.5, 1.5);
     }
-    Ok(play_json(&play))
+    Ok(play_json(&editor, &play))
 }
 
 /// Hold movement keys for a number of frames, exactly as a player would.
@@ -1342,16 +1380,20 @@ fn play_move(
     Ok(json!({ "queued": true, "frames": frames, "input_frame": last }))
 }
 
-fn play_jump(_: In<Option<Value>>, mut play: ResMut<Playtest>) -> BrpResult {
+fn play_jump(_: In<Option<Value>>, editor: Res<Editor>, mut play: ResMut<Playtest>) -> BrpResult {
     active(&play)?;
     playtest::jump(&mut play);
-    Ok(play_json(&play))
+    Ok(play_json(&editor, &play))
 }
 
-fn play_respawn(_: In<Option<Value>>, mut play: ResMut<Playtest>) -> BrpResult {
+fn play_respawn(
+    _: In<Option<Value>>,
+    editor: Res<Editor>,
+    mut play: ResMut<Playtest>,
+) -> BrpResult {
     active(&play)?;
     playtest::respawn(&mut play);
-    Ok(play_json(&play))
+    Ok(play_json(&editor, &play))
 }
 
 /// Open or close the door in front of the character, like pressing E.
@@ -1364,9 +1406,9 @@ fn play_interact(
     active(&play)?;
     let door = playtest::toggle_door(&editor, &mut play, &mut engine);
     Ok(json!({
-        "door": door.map(|e| edge_json(e, WallStyle::Door)),
+        "door": door.map(|e| door_json(&editor, e)),
         "open": door.is_some_and(|e| play.open_doors.contains(&e)),
-        "playtest": play_json(&play),
+        "playtest": play_json(&editor, &play),
     }))
 }
 
@@ -1390,6 +1432,18 @@ mod tests {
     }
 
     #[test]
+    fn kaykit_catalog_and_state_are_stable() {
+        let value = json!({
+            "catalog": catalog(In(None)).unwrap(),
+            "state": level_json(&crate::golden::busy_editor()),
+        });
+        crate::golden::assert_golden(
+            "kaykit_catalog.json",
+            &serde_json::to_string_pretty(&value).unwrap(),
+        );
+    }
+
+    #[test]
     fn cells_edges_and_styles_decode_from_every_accepted_form() {
         assert_eq!(cell_value(&json!([1, 2]), 4).unwrap(), Cell([1, 4, 2]));
         assert_eq!(cell_value(&json!([1, 8, 2]), 4).unwrap(), Cell([1, 8, 2]));
@@ -1406,16 +1460,32 @@ mod tests {
         assert_eq!(by_side, by_vertex);
         assert_eq!(
             wall_style_value(&json!("door / scaffold")).unwrap(),
-            WallStyle::DoorScaffold
+            crate::walls::style("DoorScaffold")
         );
         assert_eq!(
             wall_style_value(&json!("wall_gated")).unwrap(),
-            WallStyle::Grate
+            crate::walls::style("Grate")
         );
         assert_eq!(floor_style_value(&json!("dark wood")).unwrap(), 3);
         assert_eq!(prop_kind_value(&json!("Stacked crates")).unwrap(), 4);
         assert_eq!(rotation_param(&json!({ "r": 270 }), "r").unwrap(), Some(3));
         assert!(rotation_param(&json!({ "r": 4 }), "r").is_err());
+    }
+
+    #[test]
+    fn ids_are_never_shadowed_by_earlier_labels_or_models() {
+        let entries = [
+            ["table_medium", "Table", "table_medium"],
+            ["chair", "Chair", "chair"],
+            ["table", "Table", "table_new"],
+        ];
+        let lookup = |name: &str| lookup_name(name, &entries, |e| e.map(String::from));
+        assert_eq!(lookup("table"), Some(2));
+        assert_eq!(lookup("TABLE"), Some(2));
+        assert_eq!(lookup("table_new"), Some(2));
+        assert_eq!(lookup("Table medium"), Some(0));
+        assert_eq!(lookup("Chair"), Some(1));
+        assert_eq!(lookup("stool"), None);
     }
 
     #[test]
@@ -1446,7 +1516,7 @@ mod tests {
             },
             1,
         );
-        e.convert_wall(Edge::side(Cell([0, 0, 0]), 0), WallStyle::Door);
+        e.convert_wall(Edge::side(Cell([0, 0, 0]), 0), crate::walls::style("Door"));
         assert!(e.place_prop(
             Prop {
                 kind: 0,
@@ -1550,5 +1620,40 @@ mod tests {
         world.run_system_with(undo, None).unwrap().unwrap();
         assert!(world.resource::<Editor>().rooms.is_empty());
         assert!(world.run_system_with(undo, None).unwrap().is_err());
+    }
+
+    #[test]
+    fn open_doors_report_the_style_of_their_edge() {
+        let mut e = editor();
+        e.apply_floor_action(
+            FloorSelection {
+                start: Cell([0, 0, 0]),
+                end: Cell([1, 0, 1]),
+            },
+            FloorAction::Create,
+        );
+        let edge = Edge::side(Cell([0, 0, 0]), 0);
+        let scaffold = crate::walls::style("DoorScaffold");
+        assert!(e.convert_wall(edge, scaffold));
+        // Stand in the room's first cell and look straight at the doorway.
+        let feet = Cell([0, 0, 0]).center();
+        let to_door = (edge.center() - feet).with_y(0.);
+        let mut play = Playtest::default();
+        play.active = true;
+        play.yaw = f32::atan2(-to_door.x, -to_door.z);
+        play.character.feet = feet;
+        let mut app = App::new();
+        app.insert_resource(e)
+            .insert_resource(play)
+            .init_non_send::<PhysicsEngine>();
+        let world = app.world_mut();
+        let interact = world.register_system(play_interact);
+        let opened = world.run_system_with(interact, None).unwrap().unwrap();
+        assert_eq!(opened["open"], true);
+        assert_eq!(opened["door"]["style"], "DoorScaffold");
+        let open_doors = &opened["playtest"]["open_doors"];
+        assert_eq!(open_doors.as_array().unwrap().len(), 1);
+        assert_eq!(open_doors[0]["style"], "DoorScaffold");
+        assert_eq!(open_doors[0]["label"], scaffold.label());
     }
 }

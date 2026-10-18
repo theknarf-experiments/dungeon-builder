@@ -1,0 +1,203 @@
+// Asset pack manifest for the bundled KayKit Dungeon Remastered pack.
+//
+// Every path is relative to this file. The editor reads only this manifest to
+// find models, so a different pack can replace this directory without a rebuild.
+(
+    name: "KayKit Dungeon Remastered",
+    // Models live in `<dir>/<asset>.<extension>`; `scene` picks the glTF scene to
+    // spawn (Bevy's `#Scene<n>` label).
+    models: (dir: "Assets/gltf", extension: "gltf", scene: 0),
+    // `tile` is the world-space width of one floor cell. KayKit floor tiles are 4x4.
+    // `floor_step` is the height between storeys in whole world units; levels sit
+    // at y = 0, floor_step, 2 * floor_step, ... `floor_surface` is the height of
+    // the walkable top of a floor tile above its cell's y (props rest on it).
+    grid: (tile: 4.0, floor_step: 4, floor_surface: 0.05),
+    // Wall sections span one tile and stand `height` tall. The depths are half
+    // thicknesses of boxes centred on the wall line: `pick_half_depth` for the
+    // mouse-pick box, `clearance_half_depth` for the box props must not enter,
+    // and `highlight_depth` is the full depth of the selected-wall highlight
+    // (wide enough to enclose the decorative trim).
+    walls: (
+        height: 4.0,
+        pick_half_depth: 0.55,
+        clearance_half_depth: 0.16,
+        highlight_depth: 1.82,
+        // Junction models stand on grid vertices, one per vertex where plain wall
+        // edges meet. Each arm spans half an edge. `base_mask` lists the arms of
+        // the unrotated model as bits: +X = 1, +Z = 2, -X = 4, -Z = 8. A
+        // junction is rotated by the first number of positive quarter turns about
+        // Y (each maps +X to -Z) that turns `base_mask` into the vertex's arms.
+        //   end:      one arm (wall_half has its arm along +X)
+        //   straight: two opposite arms, 0b0101 or 0b1010
+        //   corner:   two adjacent arms (wall_corner has them along +Z and -X)
+        //   tee:      three arms
+        //   cross:    all four arms, 0b1111
+        junctions: (
+            end: (asset: "wall_half", base_mask: 0b0001),
+            straight: (asset: "wall", base_mask: 0b0101),
+            corner: (asset: "wall_corner", base_mask: 0b0110),
+            tee: (asset: "wall_Tsplit", base_mask: 0b0111),
+            cross: (asset: "wall_crossing", base_mask: 0b1111),
+        ),
+        // Wall section models an edge can be converted to, in editor order. The
+        // first entry is the plain wall (no override); `door: true` marks styles
+        // whose model contains a swinging door leaf. `id` is the protocol name.
+        styles: [
+            (id: "Plain", label: "Plain wall", asset: "wall"),
+            (id: "Door", label: "Door", asset: "wall_doorway", door: true),
+            (id: "DoorScaffold", label: "Door / scaffold", asset: "wall_doorway_scaffold", door: true),
+            (id: "WindowOpen", label: "Open window", asset: "wall_window_open"),
+            (id: "WindowClosed", label: "Closed window", asset: "wall_window_closed"),
+            (id: "WindowOpenScaffold", label: "Open window / scaffold", asset: "wall_window_open_scaffold"),
+            (id: "WindowClosedScaffold", label: "Closed window / scaffold", asset: "wall_window_closed_scaffold"),
+            (id: "ArchedWindowOpen", label: "Open arched window", asset: "wall_archedwindow_open"),
+            (id: "ArchedWindowGated", label: "Grated arched window", asset: "wall_archedwindow_gated"),
+            (id: "ArchedWindowGatedScaffold", label: "Grated arch / scaffold", asset: "wall_archedwindow_gated_scaffold"),
+            (id: "Grate", label: "Grate", asset: "wall_gated"),
+            (id: "Pillar", label: "Wall with pillar", asset: "wall_pillar"),
+            (id: "Arch", label: "Arch", asset: "wall_arched"),
+            (id: "Broken", label: "Broken wall", asset: "wall_broken"),
+            (id: "Cracked", label: "Cracked wall", asset: "wall_cracked"),
+            (id: "Scaffold", label: "Scaffold wall", asset: "wall_scaffold"),
+            (id: "OpenScaffold", label: "Open scaffold", asset: "wall_open_scaffold"),
+            (id: "Shelves", label: "Wall with shelves", asset: "wall_shelves"),
+            (id: "Sloped", label: "Sloped wall", asset: "wall_sloped"),
+        ],
+    ),
+    // The stair is one model spanning one tile and rising one `floor_step`.
+    // Unrotated, its high end is at local Z=0 and its low end at Z=tile; the
+    // origin sits `ascent_offset` from the base cell centre toward the ascent.
+    // `under_floor` is laid beneath it. `pick_half_height` is half the model's
+    // height. `ramp` replaces the stair mesh for collision with a smooth slope
+    // in the model's local space, rising `grid.floor_step` over `grid.tile`:
+    // a tread between +-tread_half_width, rails out to +-half_width, lifted by
+    // tread_lift / rail_lift above the slope line, with its underside at `bottom`.
+    stairs: (
+        asset: "stairs_narrow",
+        under_floor: "floor_tile_large",
+        ascent_offset: 2.0,
+        pick_half_height: 2.55,
+        ramp: Some((
+            half_width: 2.0,
+            tread_half_width: 1.15,
+            tread_lift: 0.05,
+            rail_lift: 1.1,
+            bottom: -0.1,
+        )),
+    ),
+    // Door wall models contain a leaf node whose name ends with `leaf_suffix`;
+    // it swings `open_quarter_turns` quarter turns about its own pivot (negative
+    // is clockwise seen from above). A door cannot close on a player standing
+    // within `clearance` of its centre.
+    doors: (leaf_suffix: "_door", open_quarter_turns: -1, clearance: 0.85),
+    // Floor styles a room cell can be painted with, in editor order. The first
+    // is the default for unpainted cells; `label` is the protocol name and
+    // `safe_spawn: false` forbids spawning on it. Each recipe tiles a cell:
+    //   Mixed:  a tile-sized `large` model on one cell in `large_every` (by a
+    //           cell hash), otherwise `subdivide`x`subdivide` `small` pieces.
+    //           A piece uses small[hash % small_modulo] (default small.len()),
+    //           or `small_fallback` when that index is past the list.
+    //   Block:  a `cells`x`cells` `block` model where a square of same-style
+    //           cells in one room fits, else a tile-sized `single` model.
+    //   Single: one tile-sized `asset` per cell.
+    // `rotate` turns pieces by a hashed quarter turn. Pivots are model centres.
+    floors: (
+        styles: [
+            (
+                label: "Stone",
+                safe_spawn: true,
+                recipe: Mixed(
+                    large: "floor_tile_large",
+                    large_every: 3,
+                    subdivide: 2,
+                    rotate: true,
+                    small: [
+                        "floor_tile_small_broken_A",
+                        "floor_tile_small_broken_B",
+                        "floor_tile_small_weeds_A",
+                        "floor_tile_small_weeds_B",
+                    ],
+                    small_modulo: Some(12),
+                    small_fallback: Some("floor_tile_small"),
+                ),
+            ),
+            (
+                label: "Dirt",
+                safe_spawn: true,
+                recipe: Mixed(
+                    large: "floor_dirt_large",
+                    large_every: 3,
+                    subdivide: 2,
+                    rotate: true,
+                    small: [
+                        "floor_dirt_small_A",
+                        "floor_dirt_small_B",
+                        "floor_dirt_small_C",
+                        "floor_dirt_small_D",
+                        "floor_dirt_small_weeds",
+                    ],
+                ),
+            ),
+            (
+                label: "Wood",
+                safe_spawn: true,
+                recipe: Mixed(
+                    large: "floor_wood_large",
+                    large_every: 3,
+                    subdivide: 2,
+                    rotate: false,
+                    small: ["floor_wood_small"],
+                ),
+            ),
+            (
+                label: "Dark wood",
+                safe_spawn: true,
+                recipe: Mixed(
+                    large: "floor_wood_large_dark",
+                    large_every: 3,
+                    subdivide: 2,
+                    rotate: false,
+                    small: ["floor_wood_small_dark"],
+                ),
+            ),
+            (
+                label: "Grate",
+                safe_spawn: true,
+                recipe: Block(
+                    block: "floor_tile_extralarge_grates",
+                    cells: 2,
+                    single: "floor_tile_big_grate",
+                ),
+            ),
+            (
+                label: "Open grate",
+                safe_spawn: false,
+                recipe: Block(
+                    block: "floor_tile_extralarge_grates_open",
+                    cells: 2,
+                    single: "floor_tile_big_grate_open",
+                ),
+            ),
+            (
+                label: "Spikes",
+                safe_spawn: false,
+                recipe: Single(asset: "floor_tile_big_spikes", rotate: true),
+            ),
+        ],
+    ),
+    // Free-positioned props, in gallery order. A prop's index in this list is
+    // its protocol kind, so the list is append-only: never reorder or remove
+    // entries. `model` defaults to `id` and names the model file to spawn.
+    props: [
+        (id: "chest", label: "Chest"),
+        (id: "chest_gold", label: "Gold chest"),
+        (id: "barrel_large", label: "Barrel"),
+        (id: "barrel_small", label: "Small barrel"),
+        (id: "crates_stacked", label: "Stacked crates"),
+        (id: "chair", label: "Chair"),
+        (id: "table_small", label: "Small table"),
+        (id: "table_medium", label: "Table"),
+        (id: "bed_frame", label: "Bed"),
+        (id: "pillar", label: "Pillar"),
+    ],
+)

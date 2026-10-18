@@ -27,7 +27,7 @@ pub fn card_rect(index: usize, size: Vec2) -> Rect {
     let gap = 16.;
     let top = 76.;
     let cols = (((size.x - 2. * padding + gap) / 200.) as usize).clamp(1, 5);
-    let rows = props::TYPES.len().div_ceil(cols);
+    let rows = props::types().len().div_ceil(cols);
     let width = ((size.x - 2. * padding - gap * (cols - 1) as f32) / cols as f32).max(1.);
     let height = ((size.y - top - padding - gap * (rows - 1) as f32) / rows as f32).max(1.);
     let min = Vec2::new(
@@ -37,7 +37,7 @@ pub fn card_rect(index: usize, size: Vec2) -> Rect {
     Rect::from_corners(min, min + Vec2::new(width, height))
 }
 pub fn choose(tool: &mut RoomTool, cursor: Vec2, size: Vec2) {
-    if let Some(kind) = (0..props::TYPES.len()).find(|i| card_rect(*i, size).contains(cursor)) {
+    if let Some(kind) = (0..props::types().len()).find(|i| card_rect(*i, size).contains(cursor)) {
         tool.cancel_props();
         tool.placing_prop = Some(kind);
         tool.prop_rotation = 0;
@@ -94,60 +94,70 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
             ..default()
         },
     ));
-    for (kind, (asset, name)) in props::TYPES.iter().enumerate() {
-        let image = images.add(Image::new_target_texture(
-            384,
-            384,
-            TextureFormat::Bgra8UnormSrgb,
-            None,
-        ));
+    for (kind, def) in props::types().iter().enumerate() {
         let anchor = Vec3::new(10000. + kind as f32 * 40., 10000., 0.);
         let prop = props::Prop {
             kind,
             position: anchor.to_array(),
             rotation: 0,
         };
-        let placement = prop.placement().expect("Gallery model is available");
-        let (min, max) = prop.bounds().unwrap();
-        let center = (min + max) * 0.5;
-        let diagonal = (max - min).length();
-        commands.spawn((
-            ThumbnailModel,
-            WorldAssetRoot(server.load(format!("{asset}.gltf#Scene0"))),
-            Transform::from_translation(Vec3::from_array(placement.position)),
-            RenderLayers::layer(1),
-        ));
-        commands.spawn((
-            ThumbnailCamera,
-            Camera3d::default(),
-            Camera {
-                order: -1,
-                is_active: false,
-                clear_color: Color::srgb(0.065, 0.08, 0.115).into(),
-                ..default()
-            },
-            RenderTarget::Image(image.clone().into()),
-            Projection::Orthographic(OrthographicProjection {
-                scaling_mode: ScalingMode::FixedVertical {
-                    viewport_height: diagonal * 1.2,
+        // A prop whose model cannot be read still gets its card, marked missing,
+        // without a thumbnail.
+        let image = if let (Some(placement), Some((min, max))) = (prop.placement(), prop.bounds()) {
+            let image = images.add(Image::new_target_texture(
+                384,
+                384,
+                TextureFormat::Bgra8UnormSrgb,
+                None,
+            ));
+            let center = (min + max) * 0.5;
+            let diagonal = (max - min).length();
+            commands.spawn((
+                ThumbnailModel,
+                WorldAssetRoot(server.load(crate::pack::get().scene_path(&placement.asset))),
+                Transform::from_translation(Vec3::from_array(placement.position)),
+                RenderLayers::layer(1),
+            ));
+            commands.spawn((
+                ThumbnailCamera,
+                Camera3d::default(),
+                Camera {
+                    order: -1,
+                    is_active: false,
+                    clear_color: Color::srgb(0.065, 0.08, 0.115).into(),
+                    ..default()
                 },
-                near: 0.1,
-                far: 30.,
-                ..OrthographicProjection::default_3d()
-            }),
-            Transform::from_translation(center + Vec3::new(1.2, 0.9, 1.7).normalize() * 10.)
-                .looking_at(center, Vec3::Y),
-            RenderLayers::layer(1),
-        ));
-        commands.spawn((
-            PointLight {
-                intensity: 1_500_000.,
-                shadow_maps_enabled: false,
-                ..default()
-            },
-            Transform::from_translation(center + Vec3::new(3., 5., 4.)),
-            RenderLayers::layer(1),
-        ));
+                RenderTarget::Image(image.clone().into()),
+                Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::FixedVertical {
+                        viewport_height: diagonal * 1.2,
+                    },
+                    near: 0.1,
+                    far: 30.,
+                    ..OrthographicProjection::default_3d()
+                }),
+                Transform::from_translation(center + Vec3::new(1.2, 0.9, 1.7).normalize() * 10.)
+                    .looking_at(center, Vec3::Y),
+                RenderLayers::layer(1),
+            ));
+            commands.spawn((
+                PointLight {
+                    intensity: 1_500_000.,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_translation(center + Vec3::new(3., 5., 4.)),
+                RenderLayers::layer(1),
+            ));
+            Some(image)
+        } else {
+            None
+        };
+        let name = if image.is_some() {
+            def.label.clone()
+        } else {
+            format!("{} (missing)", def.label)
+        };
         let card = commands
             .spawn((
                 ChildOf(panel),
@@ -161,20 +171,22 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
                 BackgroundColor(Color::srgb(0.065, 0.08, 0.115)),
             ))
             .id();
+        if let Some(image) = image {
+            commands.spawn((
+                ChildOf(card),
+                ThumbnailImage(kind),
+                ImageNode::new(image),
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(1.),
+                    height: px(1.),
+                    ..default()
+                },
+            ));
+        }
         commands.spawn((
             ChildOf(card),
-            ThumbnailImage(kind),
-            ImageNode::new(image),
-            Node {
-                position_type: PositionType::Absolute,
-                width: px(1.),
-                height: px(1.),
-                ..default()
-            },
-        ));
-        commands.spawn((
-            ChildOf(card),
-            label(name, 17.),
+            label(&name, 17.),
             Node {
                 position_type: PositionType::Absolute,
                 left: px(12.),
@@ -245,7 +257,7 @@ pub fn update(
     let hovering = visible
         && window.focused
         && window.cursor_position().is_some_and(|position| {
-            (0..props::TYPES.len()).any(|kind| card_rect(kind, size).contains(position))
+            (0..props::types().len()).any(|kind| card_rect(kind, size).contains(position))
         });
     let pointer = CursorIcon::System(SystemCursorIcon::Pointer);
     if hovering {
@@ -274,7 +286,7 @@ pub fn update(
     if let Some(p) = tool.selected_prop.and_then(|i| editor.props.get(i)) {
         name.0 = format!(
             "{} / {} degrees",
-            props::TYPES[p.kind].1,
+            props::types()[p.kind].label,
             p.rotation as u32 * 90
         );
     }
@@ -330,7 +342,7 @@ mod tests {
             Vec2::new(800., 600.),
             Vec2::new(360., 800.),
         ] {
-            for kind in 0..props::TYPES.len() {
+            for kind in 0..props::types().len() {
                 let rect = card_rect(kind, size);
                 assert!(
                     rect.min.x >= 0.
@@ -389,7 +401,11 @@ mod tests {
         let mut cameras = app
             .world_mut()
             .query_filtered::<(&Camera, &RenderTarget, &RenderLayers), With<ThumbnailCamera>>();
-        assert_eq!(cameras.iter(app.world()).count(), props::TYPES.len());
+        let available = |kind: usize| crate::pack::get().prop_bounds(kind).is_some();
+        assert_eq!(
+            cameras.iter(app.world()).count(),
+            (0..props::types().len()).filter(|k| available(*k)).count()
+        );
         let mut targets = BTreeSet::new();
         for (camera, target, layer) in cameras.iter(app.world()) {
             assert!(camera.is_active);
@@ -402,7 +418,7 @@ mod tests {
         let mut cards = app.world_mut().query::<(Entity, &Card, &ChildOf, &Node)>();
         let mut labels = app.world_mut().query::<(&ChildOf, &Text)>();
         let mut images = app.world_mut().query::<(&ChildOf, &ImageNode)>();
-        assert_eq!(cards.iter(app.world()).count(), props::TYPES.len());
+        assert_eq!(cards.iter(app.world()).count(), props::types().len());
         for (entity, card, _, node) in cards.iter(app.world()) {
             assert_eq!(
                 node.left,
@@ -411,12 +427,14 @@ mod tests {
             assert!(
                 labels
                     .iter(app.world())
-                    .any(|(p, t)| p.parent() == entity && t.0 == props::TYPES[card.0].1)
+                    .any(|(p, t)| p.parent() == entity && t.0 == props::types()[card.0].label)
+                    == available(card.0)
             );
-            assert!(
+            assert_eq!(
                 images
                     .iter(app.world())
-                    .any(|(p, i)| p.parent() == entity && targets.contains(&i.image.id()))
+                    .any(|(p, i)| p.parent() == entity && targets.contains(&i.image.id())),
+                available(card.0)
             );
         }
         let root = app.world_mut().spawn(ThumbnailModel).id();

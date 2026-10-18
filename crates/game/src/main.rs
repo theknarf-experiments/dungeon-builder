@@ -6,6 +6,9 @@ use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 mod floor_picker;
 mod floors;
+#[cfg(test)]
+mod golden;
+mod pack;
 mod physics;
 mod playtest;
 mod prop_picker;
@@ -13,13 +16,25 @@ mod props;
 mod remote;
 mod rooms;
 mod walls;
-use rooms::{Cell, Edge, Stair, TILE};
+use rooms::{Cell, Edge, Stair, tile};
 use walls::{WallOverrides, WallStyle};
 
 const INSPECTOR_TOP: f32 = 0.0;
 const INSPECTOR_WIDTH: f32 = 300.0;
 const FLOOR_ACTION_TOP: f32 = 72.;
 const OPTIONS_PER_PAGE: usize = 10;
+// Overlay heights in world units above the pack's floor surface, so overlays
+// sit just above the floor tiles without z-fighting them. See `overlay_lift`.
+const GRID_LIFT: f32 = 0.02;
+const FLOOR_HIGHLIGHT_LIFT: f32 = 0.07;
+const CELL_MARK_LIFT: f32 = 0.10;
+const ARROW_LIFT: f32 = 0.15;
+
+/// Height above a floor's y of an overlay drawn `delta` above the walkable
+/// floor surface.
+fn overlay_lift(delta: f32) -> f32 {
+    pack::get().grid.floor_surface + delta
+}
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -33,9 +48,18 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let root = project_root();
-    let assets = root.join("dungeon_pack/Assets/gltf");
-    assert!(assets.is_dir(), "dungeon_pack/Assets/gltf must exist");
+    let manifest = options
+        .pack
+        .clone()
+        .or_else(|| std::env::var_os("DUNGEON_PACK").map(PathBuf::from))
+        .unwrap_or_else(pack::default_path);
+    // `Pack::load` errors already name the manifest path.
+    if let Err(message) = pack::Pack::load(&manifest).and_then(pack::install) {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+    let assets = pack::get().models_dir();
+    assert!(assets.is_dir(), "{} must exist", assets.display());
     let mut app = App::new();
     let plugins = DefaultPlugins.set(AssetPlugin {
         file_path: assets.to_string_lossy().into_owned(),
@@ -126,6 +150,19 @@ struct Placement {
     asset: String,
     position: [f32; 3],
     rotation: u8,
+    role: Role,
+    /// World-unit floor level the placement belongs to, for floor visibility.
+    floor: f32,
+}
+
+/// What a placement is, so consumers never infer it from asset names or positions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Role {
+    Floor,
+    Junction,
+    WallSection { edge: Edge, style: WallStyle },
+    Stair,
+    Prop(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -188,7 +225,7 @@ impl Editor {
 
     fn convert_wall(&mut self, edge: Edge, style: WallStyle) -> bool {
         if !rooms::wall_edges(&self.rooms, &self.regions, &self.stairs).contains(&edge)
-            || self.walls.get(&edge).copied().unwrap_or(WallStyle::Plain) == style
+            || self.walls.get(&edge).copied().unwrap_or(WallStyle::PLAIN) == style
         {
             return false;
         }
@@ -358,7 +395,7 @@ impl Editor {
         if self.spawn.is_some_and(|c| !self.valid_spawn(c)) {
             self.spawn = None;
         }
-        self.status = format!("Floor: {}", floors::STYLES[style].label);
+        self.status = format!("Floor: {}", floors::styles()[style].label);
         true
     }
 
@@ -504,8 +541,10 @@ fn pick_stair_tile(origin: Vec3, direction: Vec3, editor: &Editor) -> Option<(Ce
             } else {
                 return None;
             };
-            let center = stair.base.center() + Vec3::Y * 2.55;
-            let half = Vec3::new(2.03, 2.55, 2.03);
+            let pack = pack::get();
+            let h = pack.stairs.pick_half_height;
+            let center = stair.base.center() + Vec3::Y * h;
+            let half = Vec3::new(pack.half_tile() + 0.03, h, pack.half_tile() + 0.03);
             walls::ray_box(origin, direction, center - half, center + half)
                 .map(|distance| (tile, distance))
         })
@@ -526,7 +565,7 @@ fn number_floor(keys: &ButtonInput<KeyCode>) -> Option<i32> {
     ]
     .iter()
     .position(|key| keys.just_pressed(*key))
-    .map(|index| index as i32 * 4)
+    .map(|index| index as i32 * pack::get().grid.floor_step)
 }
 
 fn visible_floor_actions(editor: &Editor, selection: FloorSelection) -> Vec<FloorAction> {
@@ -817,11 +856,11 @@ fn navigate(
 fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Placement) {
     let entity = commands
         .spawn((
-            WorldAssetRoot(server.load(format!("{}.gltf#Scene0", placement.asset))),
+            WorldAssetRoot(server.load(pack::get().scene_path(&placement.asset))),
             Transform::from_translation(Vec3::from_array(placement.position)).with_rotation(
                 Quat::from_rotation_y(placement.rotation as f32 * std::f32::consts::FRAC_PI_2),
             ),
-            Placed(props::floor_height(placement)),
+            Placed(placement.floor),
         ))
         .id();
     if let Some(edge) = physics::door_edge(placement) {
@@ -961,7 +1000,7 @@ fn edit(
                 rebuild |= room_tool.apply_floor_action(&mut editor, FloorAction::Remove);
             }
             if let Some(edge) = room_tool.selected_wall {
-                rebuild |= editor.convert_wall(edge, WallStyle::Plain);
+                rebuild |= editor.convert_wall(edge, WallStyle::PLAIN);
             }
         }
     }
@@ -1017,8 +1056,8 @@ fn edit(
             if mouse.just_pressed(MouseButton::Left) {
                 if (INSPECTOR_TOP + 58.0..INSPECTOR_TOP + 338.0).contains(&cursor.y) {
                     let row = ((cursor.y - INSPECTOR_TOP - 58.) / 28.) as usize;
-                    if let Some(&style) =
-                        WallStyle::ALL.get(room_tool.wall_page * OPTIONS_PER_PAGE + row)
+                    if let Some(style) =
+                        WallStyle::get(room_tool.wall_page * OPTIONS_PER_PAGE + row)
                     {
                         let edge = room_tool.selected_wall.unwrap();
                         rebuild |= editor.convert_wall(edge, style);
@@ -1029,7 +1068,7 @@ fn edit(
                         room_tool.wall_page = room_tool.wall_page.saturating_sub(1);
                     } else {
                         room_tool.wall_page = (room_tool.wall_page + 1)
-                            .min(WallStyle::ALL.len().div_ceil(OPTIONS_PER_PAGE) - 1);
+                            .min(WallStyle::count().div_ceil(OPTIONS_PER_PAGE) - 1);
                     }
                 }
             }
@@ -1111,10 +1150,8 @@ fn edit(
                             let current = drag
                                 .wall
                                 .and_then(|edge| editor.walls.get(&edge).copied())
-                                .unwrap_or(WallStyle::Plain);
-                            room_tool.wall_page =
-                                WallStyle::ALL.iter().position(|s| *s == current).unwrap()
-                                    / OPTIONS_PER_PAGE;
+                                .unwrap_or(WallStyle::PLAIN);
+                            room_tool.wall_page = current.0 as usize / OPTIONS_PER_PAGE;
                         } else {
                             room_tool.selected_floor =
                                 Some(if cursor.distance(drag.pointer_start) < 6. {
@@ -1167,13 +1204,19 @@ fn update_wall_highlight(
     let (transform, visibility) = &mut *highlight;
     if let Some(edge) = tool.selected_wall {
         // Enclose the wall's decorative details as well as its main faces.
-        **transform = Transform::from_translation(edge.center() + Vec3::Y * 2.).with_scale(
-            if edge.axis == 0 {
-                Vec3::new(4.04, 4.04, 1.82)
-            } else {
-                Vec3::new(1.82, 4.04, 4.04)
-            },
+        let pack = pack::get();
+        let (along, up, depth) = (
+            pack.grid.tile + 0.04,
+            pack.walls.height + 0.04,
+            pack.walls.highlight_depth,
         );
+        **transform =
+            Transform::from_translation(edge.center() + Vec3::Y * (pack.walls.height / 2.))
+                .with_scale(if edge.axis == 0 {
+                    Vec3::new(along, up, depth)
+                } else {
+                    Vec3::new(depth, up, along)
+                });
         **visibility = Visibility::Visible;
     } else {
         **visibility = Visibility::Hidden;
@@ -1209,9 +1252,14 @@ fn update_floor_highlight(
     {
         let a = selection.start.center();
         let b = selection.end.center();
-        **transform = Transform::from_translation((a + b) / 2. + Vec3::Y * 0.12).with_scale(
-            Vec3::new((a.x - b.x).abs() + TILE, 0.04, (a.z - b.z).abs() + TILE),
-        );
+        **transform = Transform::from_translation(
+            (a + b) / 2. + Vec3::Y * overlay_lift(FLOOR_HIGHLIGHT_LIFT),
+        )
+        .with_scale(Vec3::new(
+            (a.x - b.x).abs() + tile(),
+            0.04,
+            (a.z - b.z).abs() + tile(),
+        ));
         **visibility = Visibility::Visible;
     } else {
         **visibility = Visibility::Hidden;
@@ -1250,8 +1298,8 @@ fn update_floor_inspector(
             Some(stair) => format!(
                 "SELECTED STAIRS\n{} degrees / floor {} to {}",
                 stair.rotation as u32 * 90,
-                stair.base.0[1] / 4 + 1,
-                stair.base.0[1] / 4 + 2
+                stair.base.0[1] / pack::get().grid.floor_step + 1,
+                stair.base.0[1] / pack::get().grid.floor_step + 2
             ),
             None => format!("SELECTED FLOOR\n{total} cells / {occupied} in rooms"),
         },
@@ -1316,21 +1364,22 @@ fn draw_grid(
     {
         gizmos.circle(
             Isometry3d::new(
-                spawn.center() + Vec3::Y * 0.15,
+                spawn.center() + Vec3::Y * overlay_lift(CELL_MARK_LIFT),
                 Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
             ),
             0.55,
             Color::srgb(0.3, 1., 0.6),
         );
         gizmos.arrow(
-            spawn.center() + Vec3::Y * 0.2,
+            spawn.center() + Vec3::Y * overlay_lift(ARROW_LIFT),
             spawn.center() + Vec3::Y * 1.8,
             Color::srgb(0.3, 1., 0.6),
         );
     }
-    let snap = TILE;
-    let center = (view.target / snap).round() * snap + Vec3::new(TILE / 2., 0., TILE / 2.);
-    let y = editor.height as f32 + 0.07;
+    let snap = tile();
+    let center = (view.target / snap).round() * snap
+        + Vec3::new(pack::get().half_tile(), 0., pack::get().half_tile());
+    let y = editor.height as f32 + overlay_lift(GRID_LIFT);
     for i in -25..=25 {
         let offset = i as f32 * snap;
         let extent = 25. * snap;
@@ -1363,8 +1412,8 @@ fn draw_grid(
     {
         let required = stair.required_cells();
         gizmos.arrow(
-            (required[0].center() + required[1].center()) / 2. + Vec3::Y * 0.2,
-            (required[2].center() + required[3].center()) / 2. + Vec3::Y * 0.2,
+            (required[0].center() + required[1].center()) / 2. + Vec3::Y * overlay_lift(ARROW_LIFT),
+            (required[2].center() + required[3].center()) / 2. + Vec3::Y * overlay_lift(ARROW_LIFT),
             Color::srgb(1., 0.75, 0.25),
         );
     }
@@ -1372,14 +1421,19 @@ fn draw_grid(
         && let Some(cells) = selection.cells()
     {
         let color = Color::srgb(0.4, 0.8, 1.);
+        let h = pack::get().half_tile();
+        let corners = [
+            Vec3::new(-h, 0., -h),
+            Vec3::new(h, 0., -h),
+            Vec3::new(h, 0., h),
+            Vec3::new(-h, 0., h),
+        ];
         for Cell([x, y, z]) in cells {
-            let center = Vec3::new(x as f32 * TILE, y as f32 + 0.15, z as f32 * TILE);
-            let corners = [
-                Vec3::new(-2., 0., -2.),
-                Vec3::new(2., 0., -2.),
-                Vec3::new(2., 0., 2.),
-                Vec3::new(-2., 0., 2.),
-            ];
+            let center = Vec3::new(
+                x as f32 * tile(),
+                y as f32 + overlay_lift(CELL_MARK_LIFT),
+                z as f32 * tile(),
+            );
             for i in 0..4 {
                 gizmos.line(center + corners[i], center + corners[(i + 1) % 4], color);
             }
@@ -1388,17 +1442,19 @@ fn draw_grid(
 }
 
 fn outline_wall(gizmos: &mut Gizmos, edge: Edge, color: Color) {
+    let pack = pack::get();
     let half = if edge.axis == 0 {
-        Vec3::X * 2.
+        Vec3::X * pack.half_tile()
     } else {
-        Vec3::Z * 2.
+        Vec3::Z * pack.half_tile()
     };
+    let up = Vec3::Y * pack.walls.height;
     let a = edge.center() - half;
     let b = edge.center() + half;
     gizmos.line(a, b, color);
-    gizmos.line(a, a + Vec3::Y * 4., color);
-    gizmos.line(b, b + Vec3::Y * 4., color);
-    gizmos.line(a + Vec3::Y * 4., b + Vec3::Y * 4., color);
+    gizmos.line(a, a + up, color);
+    gizmos.line(b, b + up, color);
+    gizmos.line(a + up, b + up, color);
 }
 
 fn update_inspector(
@@ -1418,9 +1474,9 @@ fn update_inspector(
     let current = tool
         .selected_wall
         .and_then(|edge| editor.walls.get(&edge).copied())
-        .unwrap_or(WallStyle::Plain);
+        .unwrap_or(WallStyle::PLAIN);
     for (row, mut text, mut color) in &mut rows {
-        if let Some(&style) = WallStyle::ALL.get(tool.wall_page * OPTIONS_PER_PAGE + row.0) {
+        if let Some(style) = WallStyle::get(tool.wall_page * OPTIONS_PER_PAGE + row.0) {
             text.0 = format!(
                 "{} {}",
                 if style == current { ">" } else { " " },
@@ -1438,7 +1494,7 @@ fn update_inspector(
     pager.0 = format!(
         "< Previous   {}/{}   Next >",
         tool.wall_page + 1,
-        WallStyle::ALL.len().div_ceil(OPTIONS_PER_PAGE)
+        WallStyle::count().div_ceil(OPTIONS_PER_PAGE)
     );
 }
 
@@ -1536,14 +1592,11 @@ mod tests {
         assert!(editor.stairs.is_empty());
         assert_eq!(editor.rooms, cells);
         assert!(
-            rooms::placements(
-                &editor.rooms,
-                &editor.walls,
-                &editor.stairs,
-                &editor.regions
-            )
-            .iter()
-            .any(|p| p.asset == "floor_tile_large" && p.position == upper.center().to_array())
+            floors::placements(&editor.snapshot())
+                .iter()
+                .any(|p| p.role == Role::Floor
+                    && Cell::from_point(Vec3::from_array(p.position), p.position[1] as i32)
+                        == upper)
         );
     }
 
@@ -1709,7 +1762,7 @@ mod tests {
         )
         .unwrap();
         let wall = Edge::side(base, 1);
-        editor.walls.insert(wall, WallStyle::WindowOpen);
+        editor.walls.insert(wall, walls::style("WindowOpen"));
         let before = editor.snapshot();
         let mixed = FloorSelection {
             start: Cell([-1, 0, 0]),
@@ -1789,18 +1842,18 @@ mod tests {
             undo: vec![],
             status: String::new(),
         };
-        assert!(editor.convert_wall(edge, WallStyle::Door));
-        assert!(editor.convert_wall(edge, WallStyle::WindowOpen));
-        assert!(!editor.convert_wall(edge, WallStyle::WindowOpen));
+        assert!(editor.convert_wall(edge, walls::style("Door")));
+        assert!(editor.convert_wall(edge, walls::style("WindowOpen")));
+        assert!(!editor.convert_wall(edge, walls::style("WindowOpen")));
         assert_eq!(editor.undo.len(), 2);
         let snapshot = editor.undo.pop().unwrap();
         editor.restore(snapshot);
-        assert_eq!(editor.walls.get(&edge), Some(&WallStyle::Door));
-        assert!(editor.convert_wall(edge, WallStyle::Plain));
+        assert_eq!(editor.walls.get(&edge), Some(&walls::style("Door")));
+        assert!(editor.convert_wall(edge, WallStyle::PLAIN));
         assert!(editor.walls.is_empty());
         let snapshot = editor.undo.pop().unwrap();
         editor.restore(snapshot);
-        assert_eq!(editor.walls.get(&edge), Some(&WallStyle::Door));
+        assert_eq!(editor.walls.get(&edge), Some(&walls::style("Door")));
     }
 
     #[test]
@@ -1813,7 +1866,7 @@ mod tests {
             spawn: None,
             rooms: BTreeSet::from([cell]),
             regions: vec![],
-            walls: WallOverrides::from([(edge, WallStyle::Door)]),
+            walls: WallOverrides::from([(edge, walls::style("Door"))]),
             stairs: BTreeSet::new(),
             floors: crate::floors::Overrides::new(),
             props: vec![],
@@ -1872,7 +1925,9 @@ mod tests {
             &mut editor.regions,
         )
         .unwrap();
-        editor.walls.insert(Edge::side(base, 1), WallStyle::Door);
+        editor
+            .walls
+            .insert(Edge::side(base, 1), walls::style("Door"));
         let snapshot = editor.undo.pop().unwrap();
         editor.restore(snapshot);
         assert_eq!(editor.snapshot(), before);

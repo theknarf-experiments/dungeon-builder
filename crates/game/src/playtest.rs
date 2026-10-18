@@ -2,7 +2,7 @@ use crate::{
     Editor, EditorHelp, RoomTool, View, label,
     physics::{Character, CollisionWorld, EYE_HEIGHT},
     rooms::Edge,
-    walls::{self, WallStyle},
+    walls,
 };
 use bevy::{
     input::mouse::AccumulatedMouseMotion,
@@ -130,6 +130,9 @@ pub fn jump(play: &mut Playtest) {
     play.jump = true;
 }
 
+/// Farthest distance at which the character can toggle a door it looks at.
+const DOOR_REACH: f32 = 3.0;
+
 /// Open or close the door the character is looking at. Returns the toggled edge.
 pub fn toggle_door(
     editor: &Editor,
@@ -141,10 +144,10 @@ pub fn toggle_door(
     let edge = editor
         .walls
         .iter()
-        .filter(|(_, style)| matches!(style, WallStyle::Door | WallStyle::DoorScaffold))
+        .filter(|(_, style)| style.is_door())
         .filter_map(|(edge, _)| {
             walls::edge_distance(origin, forward, *edge)
-                .filter(|d| *d < 3.)
+                .filter(|d| *d < DOOR_REACH)
                 .map(|d| (*edge, d))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -155,7 +158,9 @@ pub fn toggle_door(
     }
     // Do not close a leaf on the player standing in the doorway.
     let center = edge.center();
-    if !open.contains(&edge) && (play.character.feet - center).with_y(0.).length() < 0.85 {
+    if !open.contains(&edge)
+        && (play.character.feet - center).with_y(0.).length() < crate::pack::get().doors.clearance
+    {
         return None;
     }
     let scene = CollisionWorld::from_level(&editor.snapshot(), &open).ok()?;
@@ -328,7 +333,7 @@ fn door_visuals(
     roots: Query<&DoorRoot>,
 ) {
     for (entity, name, parent, mut transform, saved) in &mut leaves {
-        if !name.as_str().ends_with("_door") {
+        if !crate::pack::get().is_door_leaf(name.as_str()) {
             continue;
         }
         let mut ancestor = parent.parent();
@@ -353,7 +358,7 @@ fn door_visuals(
         *transform = closed;
         if play.active && play.open_doors.contains(&edge) {
             transform.rotation =
-                closed.rotation * Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+                closed.rotation * Quat::from_rotation_y(crate::pack::get().door_open_angle());
         }
     }
 }
@@ -457,7 +462,7 @@ mod tests {
         let mut floor_labels=app.world_mut().query_filtered::<&ChildOf,Or<(With<crate::FloorSummary>,With<crate::floor_picker::Picker>)>>();
         assert_eq!(
             floor_labels.iter(app.world()).count(),
-            crate::floors::STYLES.len() + 2
+            crate::floors::styles().len() + 2
         );
         assert!(
             floor_labels
@@ -481,7 +486,9 @@ mod tests {
             .query_filtered::<&Camera, With<crate::prop_picker::ThumbnailCamera>>();
         assert_eq!(
             thumbnail_cameras.iter(app.world()).count(),
-            crate::props::TYPES.len()
+            (0..crate::props::types().len())
+                .filter(|k| crate::pack::get().prop_bounds(*k).is_some())
+                .count()
         );
         assert!(thumbnail_cameras.iter(app.world()).all(|c| c.is_active));
         let point = crate::prop_picker::card_rect(2, Vec2::new(1280., 720.)).center();
@@ -530,7 +537,14 @@ mod tests {
         let closed = Transform::from_xyz(-0.82, 0., 0.);
         let leaf = app
             .world_mut()
-            .spawn((Name::new("wall_doorway_door"), closed, ChildOf(root)))
+            .spawn((
+                Name::new(format!(
+                    "wall_doorway{}",
+                    crate::pack::get().doors.leaf_suffix
+                )),
+                closed,
+                ChildOf(root),
+            ))
             .id();
         app.update();
         let transform = app.world().get::<Transform>(leaf).unwrap();

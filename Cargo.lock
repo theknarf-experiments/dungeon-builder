@@ -3025,6 +3025,8 @@ dependencies = [
  "bevy",
  "box3d",
  "gltf",
+ "ron",
+ "serde",
  "serde_json",
 ]
 

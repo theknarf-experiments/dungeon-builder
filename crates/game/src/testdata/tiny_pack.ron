@@ -1,0 +1,45 @@
+// Minimal test pack. It reuses the bundled KayKit models in different roles so
+// tests can prove the manifest, not the code, decides which model goes where.
+// Run the editor on it with `cargo run -p game -- --pack crates/game/src/testdata/tiny_pack.ron`.
+(
+    name: "Tiny fixture pack",
+    models: (dir: "../../../../dungeon_pack/Assets/gltf"),
+    grid: (tile: 2.0, floor_step: 2, floor_surface: 0.05),
+    walls: (
+        height: 2.0,
+        pick_half_depth: 0.3,
+        clearance_half_depth: 0.1,
+        highlight_depth: 0.9,
+        junctions: (
+            end: (asset: "wall_endcap", base_mask: 0b0001),
+            straight: (asset: "wall_half", base_mask: 0b0101),
+            corner: (asset: "wall_corner_small", base_mask: 0b0011),
+            tee: (asset: "wall_doorway_Tsplit", base_mask: 0b0111),
+            cross: (asset: "wall_crossing", base_mask: 0b1111),
+        ),
+        styles: [
+            (id: "Plain", label: "Plain wall", asset: "wall"),
+            (id: "Gate", label: "Gate", asset: "wall_gated", door: true),
+        ],
+    ),
+    stairs: (
+        asset: "stairs_wood",
+        under_floor: "floor_tile_small",
+        ascent_offset: 1.0,
+        pick_half_height: 1.0,
+    ),
+    doors: (leaf_suffix: "_gate", open_quarter_turns: 1, clearance: 0.5),
+    floors: (
+        styles: [
+            (
+                label: "Tiles",
+                safe_spawn: true,
+                recipe: Single(asset: "floor_tile_small", rotate: false),
+            ),
+        ],
+    ),
+    props: [
+        (id: "box", label: "Box", model: Some("chest")),
+        (id: "keg", label: "Keg", model: Some("barrel_small_stack")),
+    ],
+)

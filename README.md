@@ -21,8 +21,8 @@ Commit `Cargo.lock` to keep dependency resolution reproducible.
 ## Placing props
 
 Hold **Tab** to open the full-screen **Props** gallery. Each card shows a rendered
-model and its name. Click a chest, barrel, stacked crates, chair, table, bed, or
-pillar, then release **Tab**. Move the preview to the desired position and click
+model and its name. Click a card (with the bundled KayKit pack: a chest, barrel,
+stacked crates, chair, table, bed, or pillar), then release **Tab**. Move the preview to the desired position and click
 to place. Placement follows the cursor freely, with no grid snapping or
 one-prop-per-cell limit. Continue clicking to place more of the same prop.
 **R / Shift+R** rotates it by 90 degrees. A green outline marks a valid placement;
@@ -55,12 +55,13 @@ cargo run -- --size 1280x720 --port 15800
 cargo run -- --no-remote        # plain editor
 ```
 
-`dungeon-cli` wraps the protocol:
+`dungeon-cli` wraps the protocol. Style and prop names below are examples for the
+bundled KayKit pack; `dungeon-cli catalog` lists the loaded pack's names:
 
 ```sh
 cargo install --path crates/dungeon-cli   # or: alias dungeon-cli='cargo run -q -p dungeon-cli --'
 dungeon-cli catalog                       # prop kinds, wall and floor styles, coordinates
-dungeon-cli room create 0 0 5 3           # cells are 4 m tiles; (x, z) is centred at (4x, 4z)
+dungeon-cli room create 0 0 5 3           # KayKit cells are 4 m tiles; (x, z) is centred at (4x, 4z)
 dungeon-cli wall 5 1 east Door            # sides: 0/north = -Z, 1/east = +X, 2/south = +Z, 3/west = -X
 dungeon-cli floor Dirt 0 0 2 3
 dungeon-cli stairs add 4 3 --rotation 1
@@ -75,9 +76,19 @@ dungeon-cli state --section editor        # full level as JSON (rooms, walls, st
 dungeon-cli undo 2
 ```
 
+Names are matched by exact id first, then by id ignoring case and punctuation
+(`door_scaffold` finds `DoorScaffold`), then by label or model/asset name, so an
+entry's id always reaches that entry. Exported levels and `state` always use ids.
+
+`play.interact` returns the toggled `door`, and `play.*` results list
+`playtest.open_doors`. Each door reports the `style` and `label` of its wall
+edge, for example `DoorScaffold` / `Door / scaffold`. Before the asset-pack
+refactor every open door reported `Door`; any entry in `open_doors` is an open
+door, whatever its style.
+
 Edits made remotely are undoable with **Ctrl/Cmd+Z** like any other, and
 rejected actions return the same reason the UI would show (for example
-`Prop overlaps a wall`). `--height 4` or `height --level 2` targets another floor.
+`Prop overlaps a wall`). `--height 4` (KayKit storeys are 4 m apart) or `height --level 2` targets another floor.
 
 For UI testing, `dungeon-cli input ...` injects cursor moves, clicks, keys,
 scrolling and mouse motion that flow through Bevy's normal input systems, so the
@@ -96,3 +107,97 @@ prefer `--headless` for automated UI tests. Headless mode keeps every system
 running against an offscreen image and a stand-in window entity; screenshots
 capture that image. `dungeon-cli raw world.query '{...}'` reaches Bevy's
 built-in reflection methods, and `dungeon-cli --help` lists everything.
+
+## Asset pack
+
+The editor knows nothing about specific models. Everything it places comes from
+an asset pack manifest, a [RON](https://github.com/ron-rs/ron) file. The bundled
+KayKit Dungeon Remastered pack is described by `dungeon_pack/pack.ron`, whose
+comments document every field. Load another pack without rebuilding:
+
+```sh
+cargo run -- --pack path/to/pack.ron      # highest priority
+DUNGEON_PACK=path/to/pack.ron cargo run   # used when --pack is absent
+cargo run -p game -- --pack crates/game/src/testdata/tiny_pack.ron --headless   # test fixture
+```
+
+A bad manifest stops the game at startup with an error naming the file and the
+field. Paths in the manifest are relative to the manifest file.
+
+### Manifest fields
+
+- `name`: shown in logs and errors.
+- `models`: `dir` holding the models, the file `extension` (default `gltf`) and
+  the glTF `scene` index to spawn (default 0). A model named `wall` is
+  `<dir>/wall.<extension>`.
+- `grid`: `tile` is the width of one floor cell, `floor_step` the height between
+  storeys, and `floor_surface` the height of the walkable floor top above a
+  cell's y (props rest on it).
+- `walls`: section `height`, the mouse-pick, prop-clearance and highlight depths,
+  the `junctions` table and the wall `styles`.
+- `stairs`: the one-cell stair `asset`, the `under_floor` model laid beneath it,
+  `ascent_offset` from the base cell centre to the model origin,
+  `pick_half_height`, and an optional collision `ramp`. Without a ramp the stair
+  collides with its mesh.
+- `doors`: `leaf_suffix` (nodes whose name ends with it swing open),
+  `open_quarter_turns` (-3..=3; negative is clockwise from above) and the player
+  `clearance` that keeps a door from closing on someone.
+- `floors.styles`: floor materials, each with a `label`, `safe_spawn` and a recipe.
+- `props`: free-positioned props in gallery order.
+
+Junction models stand on grid vertices where plain wall edges meet, chosen by arm
+count: `end`, `straight`, `corner`, `tee` and `cross`. `base_mask` lists the
+unrotated model's arms as bits: **+X = 1, +Z = 2, -X = 4, -Z = 8**. The editor
+rotates a junction by positive quarter turns about Y (each maps +X to -Z) until
+its mask matches the vertex. Validation requires one bit for `end`, `0b0101` or
+`0b1010` for `straight`, two adjacent bits for `corner`, three for `tee` and
+`0b1111` for `cross`.
+
+### Extending a pack
+
+- **Prop**: append `(id: "lantern", label: "Lantern")` to `props`. `model`
+  defaults to `id`; set `model: Some("lantern_lit")` to spawn a different file.
+  Collision and footprint come from the model's bounds. A prop whose model cannot
+  be read is disabled on its own, with a warning.
+- **Wall style**: append `(id: "Portcullis", label: "Portcullis", asset:
+  "wall_portcullis")` to `walls.styles`. Add `door: true` when the model contains
+  a leaf node whose name ends with `doors.leaf_suffix`. Playtesting swings that
+  node about its own pivot. The first style is always the plain wall, meaning
+  "no override".
+- **Floor style**: append `(label: "Moss", safe_spawn: true, recipe: ...)` to
+  `floors.styles`, using one of the recipes below. The first style is the default
+  for unpainted cells.
+  - `Single(asset, rotate)`: one tile-sized model per cell.
+  - `Mixed(large, large_every, subdivide, rotate, small, small_modulo,
+    small_fallback)`: a tile-sized `large` model on one cell in `large_every`
+    (chosen by a cell hash); other cells are split into
+    `subdivide`x`subdivide` `small` pieces.
+  - `Block(block, cells, single)`: one `cells`x`cells` model where a square of
+    same-style cells fits, otherwise a tile-sized `single`.
+
+The id, label and index of every prop, wall style and floor style form the
+remote protocol and the saved level format. Prop and wall style ids (and floor
+style labels) must stay distinct when case and punctuation are ignored;
+validation rejects `"Door"` next to `"door"`. **Lists are append-only**: never
+reorder or remove entries, or existing levels will change meaning.
+
+### What stays hard-coded
+
+- Cell y is stored in world units, so `grid.floor_step` must be a whole number.
+- Junction walls are vertex-centred, with arms spanning half an edge.
+- Wall sections span a full edge and are modelled along X; the editor turns
+  them for Z edges.
+- Stairs occupy one cell and rise one `floor_step`.
+- Editor overlays, camera, UI and the playtest character.
+
+### Checking a pack
+
+```sh
+DUNGEON_PACK=path/to/pack.ron cargo test -p game external_pack_check
+```
+
+This loads the pack, checks that every referenced model exists, and compares
+the manifest's numbers with the model bounds: the stair under-floor against
+`tile` and `floor_surface`, the straight junction against `walls.height`, the
+stair against `tile`, `pick_half_height` and `ramp`. It also checks that every
+prop has a readable model. Without `DUNGEON_PACK`, the test does nothing.

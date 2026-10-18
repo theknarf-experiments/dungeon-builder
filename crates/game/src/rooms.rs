@@ -1,9 +1,13 @@
-use super::Placement;
+use super::{Placement, Role};
+use crate::pack::Pack;
 use crate::walls::WallOverrides;
 use bevy::prelude::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const TILE: f32 = 4.0;
+/// Width of one floor cell in world units, from the installed pack.
+pub fn tile() -> f32 {
+    crate::pack::get().grid.tile
+}
 pub const MAX_DRAG_CELLS: usize = 4096;
 
 /// Integer floor coordinates: x, elevation in world units, z.
@@ -13,16 +17,16 @@ pub struct Cell(pub [i32; 3]);
 impl Cell {
     pub fn from_point(point: Vec3, height: i32) -> Self {
         Self([
-            (point.x / TILE).round() as i32,
+            (point.x / tile()).round() as i32,
             height,
-            (point.z / TILE).round() as i32,
+            (point.z / tile()).round() as i32,
         ])
     }
     pub fn center(self) -> Vec3 {
         Vec3::new(
-            self.0[0] as f32 * TILE,
+            self.0[0] as f32 * tile(),
             self.0[1] as f32,
-            self.0[2] as f32 * TILE,
+            self.0[2] as f32 * tile(),
         )
     }
     pub fn in_bounds(self) -> bool {
@@ -78,11 +82,12 @@ impl Edge {
         }
     }
     pub fn center(self) -> Vec3 {
+        let half = crate::pack::get().half_tile();
         vertex_position(self.vertex)
             + if self.axis == 0 {
-                Vec3::X * 2.
+                Vec3::X * half
             } else {
-                Vec3::Z * 2.
+                Vec3::Z * half
             }
     }
     fn ends(self) -> [Cell; 2] {
@@ -98,7 +103,7 @@ impl Edge {
     }
 }
 
-/// A one-cell ramp rising four units. Rotation zero ascends toward -Z.
+/// A one-cell ramp rising one `floor_step`. Rotation zero ascends toward -Z.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Stair {
     pub base: Cell,
@@ -116,24 +121,28 @@ impl Stair {
     pub fn required_cells(self) -> [Cell; 4] {
         let Cell([x, y, z]) = self.base;
         let [dx, dz] = self.direction();
+        let step = crate::pack::get().grid.floor_step;
         [
             self.base,
             Cell([x - dx, y, z - dz]),
             self.opening(),
-            Cell([x + dx, y + 4, z + dz]),
+            Cell([x + dx, y + step, z + dz]),
         ]
     }
     pub fn opening(self) -> Cell {
         let Cell([x, y, z]) = self.base;
-        Cell([x, y + 4, z])
+        Cell([x, y + crate::pack::get().grid.floor_step, z])
     }
-    pub fn placement(self) -> Placement {
+    pub fn placement(self, pack: &Pack) -> Placement {
         let [dx, dz] = self.direction();
-        // The model's high end is local Z=0 and its low end is Z=4.
+        let stairs = &pack.stairs;
+        let off = stairs.ascent_offset;
+        // The model's high end is local Z=0 and its low end is Z=tile.
         placement(
-            "stairs_narrow",
-            self.base.center() + Vec3::new(dx as f32 * 2., 0., dz as f32 * 2.),
+            &stairs.asset,
+            self.base.center() + Vec3::new(dx as f32 * off, 0., dz as f32 * off),
             self.rotation,
+            Role::Stair,
         )
     }
 }
@@ -279,13 +288,16 @@ pub fn rectangle(a: Cell, b: Cell) -> Option<Vec<Cell>> {
 }
 
 fn vertex_position(Cell([x, y, z]): Cell) -> Vec3 {
-    Vec3::new(x as f32 * TILE - 2., y as f32, z as f32 * TILE - 2.)
+    let half = crate::pack::get().half_tile();
+    Vec3::new(x as f32 * tile() - half, y as f32, z as f32 * tile() - half)
 }
-fn placement(asset: &str, position: Vec3, rotation: u8) -> Placement {
+fn placement(asset: &str, position: Vec3, rotation: u8, role: Role) -> Placement {
     Placement {
         asset: asset.into(),
         position: position.to_array(),
         rotation,
+        role,
+        floor: position.y,
     }
 }
 
@@ -335,18 +347,27 @@ pub fn wall_edges(
 
 /// Each junction spans half of its incident edges, matching the pack's 2-unit arms.
 /// Converted wall sections span a full edge, omitting both junction arms.
+/// The editor goes through [`crate::floors::placements`]; tests use this directly.
+#[cfg(test)]
 pub fn placements(
     cells: &BTreeSet<Cell>,
     overrides: &WallOverrides,
     stairs: &BTreeSet<Stair>,
     regions: &Regions,
 ) -> Vec<Placement> {
-    let openings: BTreeSet<_> = stairs.iter().map(|s| s.opening()).collect();
-    let mut objects: Vec<_> = cells
-        .iter()
-        .filter(|cell| !openings.contains(cell))
-        .map(|cell| placement("floor_tile_large", cell.center(), 0))
-        .collect();
+    placements_with(crate::pack::get(), cells, overrides, stairs, regions)
+}
+
+/// [`placements`] with the junction and stair models of `pack`. Geometry still
+/// follows the installed global pack's grid.
+pub(crate) fn placements_with(
+    pack: &Pack,
+    cells: &BTreeSet<Cell>,
+    overrides: &WallOverrides,
+    stairs: &BTreeSet<Stair>,
+    regions: &Regions,
+) -> Vec<Placement> {
+    let mut objects = Vec::new();
     let mut junctions: BTreeMap<Cell, u8> = BTreeMap::new();
     for edge in wall_edges(cells, regions, stairs)
         .iter()
@@ -358,17 +379,24 @@ pub fn placements(
         *junctions.entry(b).or_default() |= backward;
     }
     // Bits are +X, +Z, -X, -Z. A positive Y quarter-turn maps +X to -Z.
+    let j = &pack.walls.junctions;
     for (vertex, mask) in junctions {
-        let count = mask.count_ones();
-        let (asset, base_mask) = match count {
-            1 => ("wall_half", 1),
-            2 if mask == 5 || mask == 10 => ("wall", 5),
-            2 => ("wall_corner", 6), // local -X and +Z
-            3 => ("wall_Tsplit", 7),
-            _ => ("wall_crossing", 15),
+        let def = match mask.count_ones() {
+            1 => &j.end,
+            2 if mask == 5 || mask == 10 => &j.straight,
+            2 => &j.corner,
+            3 => &j.tee,
+            _ => &j.cross,
         };
-        let rotation = (0..4).find(|&r| rotate_mask(base_mask, r) == mask).unwrap();
-        objects.push(placement(asset, vertex_position(vertex), rotation));
+        let rotation = (0..4)
+            .find(|&r| rotate_mask(def.base_mask, r) == mask)
+            .expect("junction base_mask cannot reach mask");
+        objects.push(placement(
+            &def.asset,
+            vertex_position(vertex),
+            rotation,
+            Role::Junction,
+        ));
     }
     let edges = wall_edges(cells, regions, stairs);
     objects.extend(
@@ -377,13 +405,17 @@ pub fn placements(
             .filter(|(edge, _)| edges.contains(edge))
             .map(|(edge, style)| {
                 placement(
-                    style.asset(),
+                    &pack.walls.styles[style.0 as usize].asset,
                     edge.center(),
                     if edge.axis == 0 { 0 } else { 1 },
+                    Role::WallSection {
+                        edge: *edge,
+                        style: *style,
+                    },
                 )
             }),
     );
-    objects.extend(stairs.iter().map(|s| s.placement()));
+    objects.extend(stairs.iter().map(|s| s.placement(pack)));
     objects
 }
 
@@ -402,6 +434,23 @@ mod tests {
     fn generate(cells: &BTreeSet<Cell>) -> Vec<Placement> {
         placements(cells, &WallOverrides::new(), &BTreeSet::new(), &vec![])
     }
+    /// Cells that receive floor models; floor output is owned by `floors::placements`.
+    fn floor_cells(cells: &BTreeSet<Cell>, stairs: &BTreeSet<Stair>) -> BTreeSet<Cell> {
+        let level = crate::Snapshot {
+            spawn: None,
+            rooms: cells.clone(),
+            regions: vec![],
+            walls: WallOverrides::new(),
+            stairs: stairs.clone(),
+            floors: crate::floors::Overrides::new(),
+            props: vec![],
+        };
+        crate::floors::placements(&level)
+            .iter()
+            .filter(|p| p.role == Role::Floor)
+            .map(|p| Cell::from_point(Vec3::from_array(p.position), p.position[1] as i32))
+            .collect()
+    }
     #[test]
     fn rectangle_uses_pack_corners_and_covers_only_perimeter() {
         let cells = rectangle(Cell([0, 0, 0]), Cell([2, 0, 1]))
@@ -409,10 +458,8 @@ mod tests {
             .into_iter()
             .collect();
         let p = generate(&cells);
-        assert_eq!(
-            p.iter().filter(|p| p.asset == "floor_tile_large").count(),
-            6
-        );
+        assert_eq!(floor_cells(&cells, &BTreeSet::new()), cells);
+        assert!(!p.iter().any(|p| p.role == Role::Floor));
         assert_eq!(boundary(&cells, &vec![]).len(), 10);
         assert_eq!(p.iter().filter(|p| p.asset == "wall_corner").count(), 4);
         assert_eq!(p.iter().filter(|p| p.asset == "wall").count(), 6);
@@ -423,6 +470,46 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from([0, 1, 2, 3])
         );
+    }
+    #[test]
+    fn junction_table_drives_assets() {
+        let text = std::fs::read_to_string(crate::pack::default_path())
+            .unwrap()
+            .replace("asset: \"wall_half\"", "asset: \"j_end\"")
+            .replace("asset: \"wall\"", "asset: \"j_straight\"")
+            .replace(
+                "asset: \"wall_corner\", base_mask: 0b0110",
+                "asset: \"j_corner\", base_mask: 0b0011",
+            )
+            .replace("asset: \"wall_Tsplit\"", "asset: \"j_tee\"")
+            .replace("asset: \"wall_crossing\"", "asset: \"j_cross\"");
+        for name in ["j_end", "j_straight", "j_corner", "j_tee", "j_cross"] {
+            assert!(text.contains(name), "{name}");
+        }
+        let fixture = Pack::parse(&text, std::path::PathBuf::new()).unwrap();
+        let cells: BTreeSet<_> = rectangle(Cell([0, 0, 0]), Cell([2, 0, 2]))
+            .unwrap()
+            .into_iter()
+            .collect();
+        let none = (WallOverrides::new(), BTreeSet::new(), vec![]);
+        let p = placements_with(&fixture, &cells, &none.0, &none.1, &none.2);
+        let kaykit = placements(&cells, &none.0, &none.1, &none.2);
+        assert_eq!(p.iter().filter(|p| p.asset == "j_corner").count(), 4);
+        assert_eq!(p.iter().filter(|p| p.asset == "j_straight").count(), 8);
+        assert_eq!(p.len(), kaykit.len());
+        // Turning the fixture base 0b0011 by `shift` gives KayKit's base 0b0110,
+        // so each fixture corner is turned `shift` more than KayKit's.
+        let shift = (0..4).find(|&r| rotate_mask(0b0011, r) == 0b0110).unwrap();
+        assert_eq!(shift, 3);
+        for (fixture, kaykit) in p.iter().zip(&kaykit) {
+            assert_eq!(fixture.role, kaykit.role);
+            if kaykit.asset == "wall_corner" {
+                assert_eq!(fixture.asset, "j_corner");
+                assert_eq!(fixture.rotation, (kaykit.rotation + shift) % 4);
+            } else {
+                assert_eq!(fixture.rotation, kaykit.rotation);
+            }
+        }
     }
     #[test]
     fn overlaps_merge_and_erasure_restores_boundary() {
@@ -453,7 +540,7 @@ mod tests {
         let door = Edge::side(Cell([0, 0, 0]), 0);
         let p = placements(
             &cells,
-            &WallOverrides::from([(door, WallStyle::Door)]),
+            &WallOverrides::from([(door, crate::walls::style("Door"))]),
             &BTreeSet::new(),
             &vec![],
         );
@@ -467,17 +554,14 @@ mod tests {
         let cells = BTreeSet::from([Cell([0, 0, 0])]);
         let original = generate(&cells);
         let edge = Edge::side(Cell([0, 0, 0]), 0);
-        for style in WallStyle::ALL
-            .into_iter()
-            .filter(|s| *s != WallStyle::Plain)
-        {
+        for style in WallStyle::all().filter(|s| *s != WallStyle::PLAIN) {
             let mut overrides = WallOverrides::new();
             crate::walls::set_style(&mut overrides, edge, style);
             let p = placements(&cells, &overrides, &BTreeSet::new(), &vec![]);
             assert_eq!(p.iter().filter(|p| p.asset == style.asset()).count(), 1);
             assert_eq!(p.iter().filter(|p| p.asset == "wall_half").count(), 2);
             assert_eq!(p.iter().filter(|p| p.asset == "wall_corner").count(), 2);
-            crate::walls::set_style(&mut overrides, edge, WallStyle::Plain);
+            crate::walls::set_style(&mut overrides, edge, WallStyle::PLAIN);
             assert_eq!(
                 placements(&cells, &overrides, &BTreeSet::new(), &vec![]),
                 original
@@ -495,13 +579,15 @@ mod tests {
         edit_room(&mut cells, &mut regions, b, b, false).unwrap();
         let shared = Edge::side(a, 1);
         let exterior = Edge::side(b, 1);
-        let mut overrides =
-            WallOverrides::from([(shared, WallStyle::Pillar), (exterior, WallStyle::Grate)]);
+        let mut overrides = WallOverrides::from([
+            (shared, crate::walls::style("Pillar")),
+            (exterior, crate::walls::style("Grate")),
+        ]);
         edit_room(&mut cells, &mut regions, b, b, true).unwrap();
         prune_connections(&cells, &mut overrides, &mut BTreeSet::new(), &regions);
         assert_eq!(
             overrides,
-            WallOverrides::from([(shared, WallStyle::Pillar)])
+            WallOverrides::from([(shared, crate::walls::style("Pillar"))])
         );
     }
 
@@ -515,13 +601,11 @@ mod tests {
             add_stair(&mut cells, &mut stairs, stair, &mut vec![]).unwrap();
             assert_eq!(cells.len(), 4);
             let p = placements(&cells, &WallOverrides::new(), &stairs, &vec![]);
-            assert_eq!(
-                p.iter().filter(|p| p.asset == "floor_tile_large").count(),
-                3
-            );
-            assert!(!p.iter().any(|p| p.asset == "floor_tile_large"
-                && p.position == stair.opening().center().to_array()));
-            let step = stair.placement();
+            assert!(!p.iter().any(|p| p.role == Role::Floor));
+            let floors = floor_cells(&cells, &stairs);
+            assert_eq!(floors.len(), 3);
+            assert!(!floors.contains(&stair.opening()));
+            let step = stair.placement(crate::pack::get());
             let rotation =
                 bevy::prelude::Quat::from_rotation_y(rotation as f32 * std::f32::consts::FRAC_PI_2);
             let top = Vec3::from_array(step.position) + rotation * Vec3::new(0., 4., 0.);
@@ -543,12 +627,7 @@ mod tests {
         cells.remove(&stair.required_cells()[1]);
         prune_connections(&cells, &mut WallOverrides::new(), &mut stairs, &vec![]);
         assert!(stairs.is_empty());
-        assert!(
-            generate(&cells)
-                .iter()
-                .any(|p| p.asset == "floor_tile_large"
-                    && p.position == stair.opening().center().to_array())
-        );
+        assert!(floor_cells(&cells, &stairs).contains(&stair.opening()));
     }
     #[test]
     fn adjacent_rooms_keep_one_shared_wall_and_accept_a_connecting_door() {
@@ -565,7 +644,7 @@ mod tests {
         assert!(boundary(&cells, &regions).contains(&shared));
         let p = placements(&cells, &WallOverrides::new(), &BTreeSet::new(), &regions);
         assert_eq!(p.iter().filter(|p| p.asset == "wall_Tsplit").count(), 2);
-        let doors = WallOverrides::from([(shared, WallStyle::Door)]);
+        let doors = WallOverrides::from([(shared, crate::walls::style("Door"))]);
         let p = placements(&cells, &doors, &BTreeSet::new(), &regions);
         assert_eq!(p.iter().filter(|p| p.asset == "wall_doorway").count(), 1);
         assert_eq!(p.iter().filter(|p| p.asset == "wall_Tsplit").count(), 0);

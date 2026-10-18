@@ -1,39 +1,27 @@
 //! Free-positioned pack props, shared by rendering, picking, validation and physics.
+use crate::pack::{Bounds, PropDef};
 use crate::*;
-use std::sync::OnceLock;
 
-pub const TYPES: &[(&str, &str)] = &[
-    ("chest", "Chest"),
-    ("chest_gold", "Gold chest"),
-    ("barrel_large", "Barrel"),
-    ("barrel_small", "Small barrel"),
-    ("crates_stacked", "Stacked crates"),
-    ("chair", "Chair"),
-    ("table_small", "Small table"),
-    ("table_medium", "Table"),
-    ("bed_frame", "Bed"),
-    ("pillar", "Pillar"),
-];
+/// Prop types in gallery order; the index is the protocol kind.
+pub fn types() -> &'static [PropDef] {
+    &crate::pack::get().props
+}
+/// Kind of the prop type `id`. Panics on an unknown id.
+#[cfg(test)]
+pub fn kind(id: &str) -> usize {
+    types()
+        .iter()
+        .position(|t| t.id == id)
+        .unwrap_or_else(|| panic!("Unknown prop type {id}"))
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prop {
     pub kind: usize,
     pub position: [f32; 3],
     pub rotation: u8,
 }
-type Bounds = (Vec3, Vec3);
 fn model_bounds(kind: usize) -> Option<Bounds> {
-    static BOUNDS: OnceLock<Result<Vec<Bounds>, String>> = OnceLock::new();
-    BOUNDS
-        .get_or_init(|| {
-            TYPES
-                .iter()
-                .map(|(asset, _)| physics::model_bounds(asset))
-                .collect()
-        })
-        .as_ref()
-        .ok()?
-        .get(kind)
-        .copied()
+    crate::pack::get().prop_bounds(kind)
 }
 impl Prop {
     pub(crate) fn placement(&self) -> Option<Placement> {
@@ -41,10 +29,16 @@ impl Prop {
         let center = (min + max) * 0.5;
         let rotation = Quat::from_rotation_y(self.rotation as f32 * std::f32::consts::FRAC_PI_2);
         let offset = rotation * Vec3::new(center.x, min.y, center.z);
+        let surface = crate::pack::get().grid.floor_surface;
+        let position = Vec3::from_array(self.position) + Vec3::Y * surface - offset;
         Some(Placement {
-            asset: TYPES.get(self.kind)?.0.into(),
-            position: (Vec3::from_array(self.position) + Vec3::Y * 0.05 - offset).to_array(),
+            asset: types().get(self.kind)?.model().into(),
+            position: position.to_array(),
             rotation: self.rotation,
+            role: Role::Prop(self.kind),
+            // The prop's own floor, recovered from the grounded y exactly as before
+            // (rounding the stored y directly would turn some -0.0 levels into 0.0).
+            floor: (position.y - surface + min.y).round(),
         })
     }
     pub fn bounds(&self) -> Option<Bounds> {
@@ -55,7 +49,8 @@ impl Prop {
         } else {
             Vec3::new(size.z, size.y, size.x) * 0.5
         };
-        let center = Vec3::from_array(self.position) + Vec3::Y * (0.05 + size.y * 0.5);
+        let center = Vec3::from_array(self.position)
+            + Vec3::Y * (crate::pack::get().grid.floor_surface + size.y * 0.5);
         Some((center - half, center + half))
     }
 }
@@ -85,7 +80,7 @@ pub fn blocks_spawn(props: &[Prop], cell: Cell) -> bool {
     props.iter().any(|p| spawn_overlap(p, cell))
 }
 pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<(), &'static str> {
-    if prop.kind >= TYPES.len()
+    if prop.kind >= types().len()
         || prop.rotation >= 4
         || !Vec3::from_array(prop.position).is_finite()
     {
@@ -110,13 +105,19 @@ pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<
         return Err("Keep the spawn point clear");
     }
     let edges = rooms::wall_edges(&level.rooms, &level.regions, &level.stairs);
+    let pack = crate::pack::get();
+    let (along, up, depth) = (
+        pack.half_tile(),
+        pack.walls.height / 2.,
+        pack.walls.clearance_half_depth,
+    );
     if edges.iter().any(|e| {
         let half = if e.axis == 0 {
-            Vec3::new(2., 2., 0.16)
+            Vec3::new(along, up, depth)
         } else {
-            Vec3::new(0.16, 2., 2.)
+            Vec3::new(depth, up, along)
         };
-        let center = e.center() + Vec3::Y * 2.;
+        let center = e.center() + Vec3::Y * up;
         overlap(bounds, (center - half, center + half))
     }) {
         return Err("Prop overlaps a wall");
@@ -138,15 +139,6 @@ pub fn prune(level: &mut Snapshot) {
             level.props.push(prop);
         }
     }
-}
-pub fn floor_height(placement: &Placement) -> f32 {
-    TYPES
-        .iter()
-        .position(|(asset, _)| *asset == placement.asset)
-        .and_then(model_bounds)
-        .map_or(placement.position[1], |(min, _)| {
-            (placement.position[1] - 0.05 + min.y).round()
-        })
 }
 pub fn placements(level: &Snapshot) -> Vec<Placement> {
     let mut out = floors::placements(level);
@@ -241,7 +233,7 @@ pub fn preview(
     {
         commands.spawn((
             Preview(prop.kind),
-            WorldAssetRoot(server.load(format!("{}.gltf#Scene0", p.asset))),
+            WorldAssetRoot(server.load(crate::pack::get().scene_path(&p.asset))),
             Transform::from_translation(Vec3::from_array(p.position)).with_rotation(
                 Quat::from_rotation_y(p.rotation as f32 * std::f32::consts::FRAC_PI_2),
             ),
@@ -285,8 +277,8 @@ mod tests {
     #[test]
     fn free_placement_multiple_props_per_cell_move_rotate_remove_and_undo() {
         let mut e = editor();
-        let a = prop(3, -0.83, -0.62);
-        let b = prop(3, 0.81, 0.74);
+        let a = prop(kind("barrel_small"), -0.83, -0.62);
+        let b = prop(kind("barrel_small"), 0.81, 0.74);
         assert!(e.place_prop(a.clone(), None));
         assert!(e.place_prop(b.clone(), None));
         assert_eq!(e.props[0].position, [-0.83, 0., -0.62]);
@@ -297,7 +289,7 @@ mod tests {
         let before = e.snapshot();
         let moved = Prop {
             rotation: 1,
-            ..prop(3, 3.17, 0.29)
+            ..prop(kind("barrel_small"), 3.17, 0.29)
         };
         assert!(e.place_prop(moved.clone(), Some(0)));
         assert_eq!(e.props[0], moved);
@@ -311,20 +303,20 @@ mod tests {
         assert_eq!(e.snapshot(), before);
         let steps = e.undo.len();
         assert!(!e.place_prop(a, Some(0)));
-        assert!(!e.place_prop(prop(0, 0., 0.), Some(99)));
+        assert!(!e.place_prop(prop(kind("chest"), 0., 0.), Some(99)));
         assert_eq!(e.undo.len(), steps);
     }
     #[test]
     fn placement_rejects_missing_floor_overlap_walls_spawn_and_stairs() {
         let mut e = editor();
-        assert!(!e.place_prop(prop(0, 20., 0.), None));
-        assert!(!e.place_prop(prop(0, 5.1, 0.), None));
+        assert!(!e.place_prop(prop(kind("chest"), 20., 0.), None));
+        assert!(!e.place_prop(prop(kind("chest"), 5.1, 0.), None));
         e.spawn = Some(Cell([0, 0, 0]));
-        assert!(!e.place_prop(prop(0, 0., 0.), None));
+        assert!(!e.place_prop(prop(kind("chest"), 0., 0.), None));
         e.spawn = None;
-        assert!(e.place_prop(prop(0, 0., 0.), None));
+        assert!(e.place_prop(prop(kind("chest"), 0., 0.), None));
         assert!(!e.valid_spawn(Cell([0, 0, 0])));
-        assert!(!e.place_prop(prop(3, 0., 0.), None));
+        assert!(!e.place_prop(prop(kind("barrel_small"), 0., 0.), None));
         e.remove_prop(0);
         e.apply_floor_action(
             FloorSelection {
@@ -333,8 +325,8 @@ mod tests {
             },
             FloorAction::Stairs,
         );
-        assert!(!e.place_prop(prop(3, 0., 0.), None));
-        assert!(!e.place_prop(prop(3, 0., 4.), None));
+        assert!(!e.place_prop(prop(kind("barrel_small"), 0., 0.), None));
+        assert!(!e.place_prop(prop(kind("barrel_small"), 0., 4.), None));
     }
     #[test]
     fn floor_edits_prune_supported_props_and_undo_restores_them() {
@@ -343,7 +335,7 @@ mod tests {
             start: Cell([0, 0, 0]),
             end: Cell([0, 0, 0]),
         };
-        e.place_prop(prop(0, 0., 0.), None);
+        e.place_prop(prop(kind("chest"), 0., 0.), None);
         let before = e.snapshot();
         e.apply_floor_action(selected, FloorAction::Remove);
         assert!(e.props.is_empty());
@@ -361,7 +353,7 @@ mod tests {
     #[test]
     fn models_are_centered_grounded_rotated_and_pickable_on_their_floor() {
         let mut e = editor();
-        for kind in 0..TYPES.len() {
+        for kind in 0..types().len() {
             for rotation in 0..4 {
                 let p = Prop {
                     rotation,
@@ -371,7 +363,8 @@ mod tests {
                 assert!(((min + max).x * 0.5 - 0.37).abs() < 0.0001);
                 assert!((min.y - 0.05).abs() < 0.0001);
                 let placement = p.placement().unwrap();
-                assert!((floor_height(&placement) - 0.).abs() < 0.0001);
+                assert_eq!(placement.floor, 0.);
+                assert_eq!(placement.role, Role::Prop(kind));
                 assert!(e.place_prop(p.clone(), None));
                 assert_eq!(pick(&e, Vec3::new(0.37, 8., -0.29), -Vec3::Y), Some(0));
                 e.height = 4;
@@ -384,7 +377,7 @@ mod tests {
     #[test]
     fn props_block_the_playtest_character_and_removal_clears_collision() {
         let mut e = editor();
-        e.place_prop(prop(0, 0., 0.), None);
+        e.place_prop(prop(kind("chest"), 0., 0.), None);
         let scene = physics::CollisionWorld::from_level(&e.snapshot(), &BTreeSet::new()).unwrap();
         let mut c = physics::Character::at(Vec3::new(-2., 0.15, 0.));
         for _ in 0..60 {
@@ -411,7 +404,7 @@ mod tests {
         prop_picker::choose(&mut tool, prop_picker::card_rect(0, size).center(), size);
         assert_eq!(tool.placing_prop, Some(0));
         assert!(tool.selected_floor.is_none());
-        e.place_prop(prop(0, 0.37, -0.29), None);
+        e.place_prop(prop(kind("chest"), 0.37, -0.29), None);
         tool.placing_prop = None;
         tool.selected_prop = Some(0);
         prop_picker::selected_click(&mut e, &mut tool, Vec2::new(size.x - 220., 68.), size.x);
