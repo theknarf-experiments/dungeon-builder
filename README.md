@@ -115,7 +115,7 @@ dungeon-cli wall 5 1 east Door            # sides: 0/north = -Z, 1/east = +X, 2/
 dungeon-cli floor Dirt 0 0 2 3
 dungeon-cli corner 4 0 ne                 # cut a corner: ne/se/sw/nw, none clears, omit to cycle (--left backwards)
 dungeon-cli stairs add 4 3 --rotation 1
-dungeon-cli stairs style 4 3 Wide         # restyle: Narrow, Stone, Wide, Long, Wood, Walled
+dungeon-cli stairs style 4 3 Wide         # restyle: Narrow, Stone, Wide, Long, Wood, Walled, WallLeft, WallRight
 dungeon-cli stairs add 6 1 --style Long   # a two-cell stair; (6, 1) is its high end
 dungeon-cli prop place chest 8.5 2.2 --rotation 2
 dungeon-cli prop place plate 8.5 2.2 --on 0  # stand on prop 0 (the chest)

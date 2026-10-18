@@ -1229,8 +1229,10 @@ mod tests {
         for (i, s) in p.stair_styles().iter().enumerate() {
             let (min, max) = bounds(&s.asset);
             let name = format!("stairs.styles[{i}] {}", s.id);
+            // A side wall may overhang the run at both ends, so the model is at
+            // least as deep as its run.
             assert!(
-                (max.z - min.z - s.run).abs() < 1e-3,
+                max.z - min.z >= s.run - 1e-3,
                 "{name}: model depth vs run {}: {min} {max}",
                 s.run
             );
@@ -1299,7 +1301,19 @@ mod tests {
     #[test]
     fn kaykit_stair_styles_match_editor_order() {
         let ids: Vec<_> = get().stair_styles().iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["Narrow", "Stone", "Wide", "Long", "Wood", "Walled"]);
+        assert_eq!(
+            ids,
+            [
+                "Narrow",
+                "Stone",
+                "Wide",
+                "Long",
+                "Wood",
+                "Walled",
+                "WallLeft",
+                "WallRight"
+            ]
+        );
         let narrow = &get().stair_styles()[0];
         assert_eq!(narrow.asset, "stairs_narrow");
         assert_eq!((narrow.length, narrow.width, narrow.run), (1, 4., 4.));

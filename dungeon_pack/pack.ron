@@ -158,6 +158,24 @@
                 pick_half_height: 2.0,
                 ramp: Some((half_width: 2.5, tread_half_width: 1.4, tread_lift: 0.05, rail_lift: 1.1, rail_height: Some(4.0), bottom: -0.1)),
             ),
+            // The narrow stairs with one sloped side wall (left or right when
+            // looking up them); the wall overhangs the ends by half a unit.
+            (
+                id: "WallLeft",
+                label: "Stairs with left wall",
+                asset: "stairs_wall_left",
+                ascent_offset: Some(2.0),
+                pick_half_height: 2.55,
+                ramp: Some((half_width: 2.0, tread_half_width: 1.15, tread_lift: 0.05, rail_lift: 1.1, bottom: -0.1)),
+            ),
+            (
+                id: "WallRight",
+                label: "Stairs with right wall",
+                asset: "stairs_wall_right",
+                ascent_offset: Some(2.0),
+                pick_half_height: 2.55,
+                ramp: Some((half_width: 2.0, tread_half_width: 1.15, tread_lift: 0.05, rail_lift: 1.1, bottom: -0.1)),
+            ),
         ],
     ),
     // Door wall models contain a leaf node whose name ends with `leaf_suffix`;

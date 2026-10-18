@@ -754,7 +754,11 @@ struct FreeCamera {
     position: Vec3,
     yaw: f32,
     pitch: f32,
+    /// Vertical field of view in degrees; small values give a long lens.
+    fov: f32,
 }
+/// Bevy's default vertical field of view, used by the orbit camera.
+const DEFAULT_FOV: f32 = 45.;
 impl FreeCamera {
     fn from_transform(transform: &Transform) -> Self {
         let (yaw, pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
@@ -762,6 +766,7 @@ impl FreeCamera {
             position: transform.translation,
             yaw,
             pitch,
+            fov: DEFAULT_FOV,
         }
     }
     fn looking_at(position: Vec3, target: Vec3) -> Self {
@@ -999,12 +1004,13 @@ fn navigate(
     mut view: ResMut<View>,
     editor: Res<Editor>,
     play: Res<playtest::Playtest>,
-    mut camera: Single<&mut Transform, With<EditorCamera>>,
+    mut camera: Single<(&mut Transform, &mut Projection), With<EditorCamera>>,
 ) {
     if play.active || keys.pressed(KeyCode::Tab) {
         wheel.clear();
         return;
     }
+    let (camera, projection) = &mut *camera;
     let dt = time.delta_secs();
     if keys.just_pressed(KeyCode::Home) {
         *view = View::default();
@@ -1012,8 +1018,16 @@ fn navigate(
     if keys.just_pressed(KeyCode::KeyF) {
         view.free = match view.free {
             Some(_) => None,
-            None => Some(FreeCamera::from_transform(&camera)),
+            None => Some(FreeCamera::from_transform(camera)),
         };
+    }
+    // The lens follows the free camera; the orbit always uses the default.
+    let wanted = view.free.map_or(DEFAULT_FOV, |f| f.fov).to_radians();
+    if !matches!(**projection, Projection::Perspective(ref p) if (p.fov - wanted).abs() < 1e-6) {
+        **projection = Projection::Perspective(PerspectiveProjection {
+            fov: wanted,
+            ..default()
+        });
     }
     if let Some(mut free) = view.free {
         // Fly: WASD along the view, Q/E down and up, arrows or right-drag to look.

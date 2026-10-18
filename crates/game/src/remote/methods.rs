@@ -266,7 +266,7 @@ fn view_json(view: &View) -> Value {
         "yaw": view.yaw,
         "distance": view.distance,
         "free": view.free.map(|f| json!({
-            "position": f.position.to_array(), "yaw": f.yaw, "pitch": f.pitch,
+            "position": f.position.to_array(), "yaw": f.yaw, "pitch": f.pitch, "fov": f.fov,
         })),
     })
 }
@@ -1514,6 +1514,7 @@ fn view_set(
     let wants_free = position.is_some()
         || look_at.is_some()
         || p.get("pitch").is_some_and(|v| !v.is_null())
+        || p.get("fov").is_some_and(|v| !v.is_null())
         || p.get("free").and_then(Value::as_bool) == Some(true);
     if wants_free {
         let mut free = view.free.unwrap_or_else(|| {
@@ -1524,13 +1525,23 @@ fn view_set(
                     position: Vec3::new(24., 30., 24.),
                     yaw: 0.,
                     pitch: 0.,
+                    fov: DEFAULT_FOV,
                 })
         });
         if let Some(position) = position {
             free.position = Vec3::from_array(position);
         }
         if let Some(target) = look_at {
-            free = FreeCamera::looking_at(free.position, Vec3::from_array(target));
+            free = FreeCamera {
+                fov: free.fov,
+                ..FreeCamera::looking_at(free.position, Vec3::from_array(target))
+            };
+        }
+        if let Some(fov) = f32_param(&p, "fov")? {
+            if !(1. ..=120.).contains(&fov) {
+                return Err(invalid("fov must be between 1 and 120 degrees"));
+            }
+            free.fov = fov;
         }
         if let Some(yaw) = f32_param(&p, "yaw")? {
             free.yaw = yaw;

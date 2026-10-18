@@ -120,6 +120,8 @@ pub(crate) fn busy_editor() -> Editor {
         ("Long", Cell([40, 0, 1])),
         ("Wood", Cell([43, 0, 1])),
         ("Walled", Cell([45, 0, 2])),
+        ("WallLeft", Cell([38, 0, 2])),
+        ("WallRight", Cell([46, 0, 2])),
     ] {
         let stair = Stair {
             style: rooms::stair_style(id),

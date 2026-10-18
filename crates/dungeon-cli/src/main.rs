@@ -408,6 +408,9 @@ enum ViewCmd {
         /// Point the free camera at this world position
         #[arg(long, num_args = 3, value_names = ["X", "Y", "Z"])]
         look_at: Option<Vec<f32>>,
+        /// Free camera vertical field of view in degrees (default 45; small = long lens)
+        #[arg(long)]
+        fov: Option<f32>,
         /// Leave free camera mode
         #[arg(long)]
         orbit: bool,
@@ -842,12 +845,13 @@ fn run(cli: Cli) -> Result<Value, Failure> {
                 position,
                 pitch,
                 look_at,
+                fov,
                 orbit,
             } => client.call(
                 "view.set",
                 json!({
                     "target": target, "yaw": yaw, "distance": distance,
-                    "position": position, "pitch": pitch, "look_at": look_at,
+                    "position": position, "pitch": pitch, "look_at": look_at, "fov": fov,
                     "free": if orbit { Some(false) } else { None },
                 }),
             ),

@@ -815,6 +815,26 @@
         "name": "Walled",
         "ramp": true,
         "width": 5.0
+      },
+      {
+        "asset": "stairs_wall_left",
+        "clear_sides": false,
+        "index": 6,
+        "label": "Stairs with left wall",
+        "length": 1,
+        "name": "WallLeft",
+        "ramp": true,
+        "width": 4.0
+      },
+      {
+        "asset": "stairs_wall_right",
+        "clear_sides": false,
+        "index": 7,
+        "label": "Stairs with right wall",
+        "length": 1,
+        "name": "WallRight",
+        "ramp": true,
+        "width": 4.0
       }
     ],
     "tile_size": 4.0,
@@ -4748,6 +4768,30 @@
           4,
           2
         ]
+      ],
+      [
+        [
+          38,
+          4,
+          1
+        ],
+        [
+          38,
+          4,
+          2
+        ]
+      ],
+      [
+        [
+          46,
+          4,
+          1
+        ],
+        [
+          46,
+          4,
+          2
+        ]
       ]
     ],
     "rooms": [
@@ -5987,6 +6031,16 @@
         4
       ],
       [
+        38,
+        4,
+        1
+      ],
+      [
+        38,
+        4,
+        2
+      ],
+      [
         39,
         0,
         0
@@ -6215,6 +6269,16 @@
         46,
         0,
         4
+      ],
+      [
+        46,
+        4,
+        1
+      ],
+      [
+        46,
+        4,
+        2
       ]
     ],
     "spawn": [
@@ -6603,6 +6667,64 @@
       },
       {
         "base": [
+          38,
+          0,
+          2
+        ],
+        "opening": [
+          38,
+          4,
+          2
+        ],
+        "required_cells": [
+          [
+            38,
+            0,
+            2
+          ],
+          [
+            38,
+            0,
+            3
+          ],
+          [
+            38,
+            4,
+            2
+          ],
+          [
+            38,
+            4,
+            1
+          ]
+        ],
+        "reserved_cells": [
+          [
+            38,
+            0,
+            2
+          ],
+          [
+            38,
+            0,
+            3
+          ],
+          [
+            38,
+            4,
+            2
+          ],
+          [
+            38,
+            4,
+            1
+          ]
+        ],
+        "rotation": 0,
+        "style": "WallLeft"
+      },
+      {
+        "base": [
           40,
           0,
           1
@@ -6794,6 +6916,64 @@
         ],
         "rotation": 0,
         "style": "Walled"
+      },
+      {
+        "base": [
+          46,
+          0,
+          2
+        ],
+        "opening": [
+          46,
+          4,
+          2
+        ],
+        "required_cells": [
+          [
+            46,
+            0,
+            2
+          ],
+          [
+            46,
+            0,
+            3
+          ],
+          [
+            46,
+            4,
+            2
+          ],
+          [
+            46,
+            4,
+            1
+          ]
+        ],
+        "reserved_cells": [
+          [
+            46,
+            0,
+            2
+          ],
+          [
+            46,
+            0,
+            3
+          ],
+          [
+            46,
+            4,
+            2
+          ],
+          [
+            46,
+            4,
+            1
+          ]
+        ],
+        "rotation": 0,
+        "style": "WallRight"
       }
     ],
     "status": "Corner: SE (cut)",
@@ -10223,6 +10403,27 @@
         ]
       },
       {
+        "axis": 0,
+        "cell": [
+          38,
+          4,
+          1
+        ],
+        "center": [
+          152.0,
+          4.0,
+          2.0
+        ],
+        "label": "Plain wall",
+        "side": 0,
+        "style": "Plain",
+        "vertex": [
+          38,
+          4,
+          1
+        ]
+      },
+      {
         "axis": 1,
         "cell": [
           38,
@@ -10267,6 +10468,27 @@
       {
         "axis": 0,
         "cell": [
+          38,
+          4,
+          3
+        ],
+        "center": [
+          152.0,
+          4.0,
+          10.0
+        ],
+        "label": "Plain wall",
+        "side": 0,
+        "style": "Plain",
+        "vertex": [
+          38,
+          4,
+          3
+        ]
+      },
+      {
+        "axis": 0,
+        "cell": [
           39,
           0,
           0
@@ -10304,6 +10526,48 @@
           39,
           0,
           5
+        ]
+      },
+      {
+        "axis": 1,
+        "cell": [
+          39,
+          4,
+          1
+        ],
+        "center": [
+          154.0,
+          4.0,
+          4.0
+        ],
+        "label": "Plain wall",
+        "side": 3,
+        "style": "Plain",
+        "vertex": [
+          39,
+          4,
+          1
+        ]
+      },
+      {
+        "axis": 1,
+        "cell": [
+          39,
+          4,
+          2
+        ],
+        "center": [
+          154.0,
+          4.0,
+          8.0
+        ],
+        "label": "Plain wall",
+        "side": 3,
+        "style": "Plain",
+        "vertex": [
+          39,
+          4,
+          2
         ]
       },
       {
@@ -10895,6 +11159,27 @@
         ]
       },
       {
+        "axis": 0,
+        "cell": [
+          46,
+          4,
+          1
+        ],
+        "center": [
+          184.0,
+          4.0,
+          2.0
+        ],
+        "label": "Plain wall",
+        "side": 0,
+        "style": "Plain",
+        "vertex": [
+          46,
+          4,
+          1
+        ]
+      },
+      {
         "axis": 1,
         "cell": [
           46,
@@ -10934,6 +11219,27 @@
           46,
           4,
           2
+        ]
+      },
+      {
+        "axis": 0,
+        "cell": [
+          46,
+          4,
+          3
+        ],
+        "center": [
+          184.0,
+          4.0,
+          10.0
+        ],
+        "label": "Plain wall",
+        "side": 0,
+        "style": "Plain",
+        "vertex": [
+          46,
+          4,
+          3
         ]
       },
       {
@@ -11039,6 +11345,48 @@
           47,
           0,
           4
+        ]
+      },
+      {
+        "axis": 1,
+        "cell": [
+          47,
+          4,
+          1
+        ],
+        "center": [
+          186.0,
+          4.0,
+          4.0
+        ],
+        "label": "Plain wall",
+        "side": 3,
+        "style": "Plain",
+        "vertex": [
+          47,
+          4,
+          1
+        ]
+      },
+      {
+        "axis": 1,
+        "cell": [
+          47,
+          4,
+          2
+        ],
+        "center": [
+          186.0,
+          4.0,
+          8.0
+        ],
+        "label": "Plain wall",
+        "side": 3,
+        "style": "Plain",
+        "vertex": [
+          47,
+          4,
+          2
         ]
       }
     ]
