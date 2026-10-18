@@ -151,7 +151,8 @@ door, whatever its style.
 look); remotely, `dungeon-cli view set --position 10 6 20 --look-at 6 1 4` places
 it anywhere for a screenshot and `view set --orbit` returns to the orbit camera.
 
-`levels/` holds remakes of the asset pack's sample scenes built this way
+`levels/` holds remakes of the asset pack's sample scenes built this way;
+`levels/kaykit_sample2.sh` is the script that builds one from an empty level
 (`dungeon-cli level import levels/kaykit_sample2.json`, then press **H** to show
 the balcony floor). `dungeon-cli screenshot shot.png --clean` captures without
 the grid and help text.
