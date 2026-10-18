@@ -36,4 +36,4 @@ r prop place box_large 3.4 9.6; r prop place box_small 3.4 9.6; r prop place box
 r prop place barrel_large 3.6 6.4; r prop place bottle_B_green 5.2 7.5; r prop place bottle_A_green 5.7 7.9
 r prop place table_long_broken 8.2 12.0 --rotation 1; r prop place stool 3.8 12.6
 r prop place stool 11.4 5.0; r prop place keyring 11.4 5.0; r prop place candle 11.6 4.8
-r show-all on; r view set --position 47 29 39 --look-at 6 3.5 6 --fov 18
+r show-all on; r view set --position 47 21 39 --look-at 6 3.5 6 --fov 18
