@@ -8,6 +8,7 @@ mod floor_picker;
 mod floors;
 #[cfg(test)]
 mod golden;
+mod help_menu;
 mod lighting;
 mod pack;
 mod physics;
@@ -92,6 +93,7 @@ fn main() {
     }
     app.add_plugins((
         lighting::LightingPlugin,
+        help_menu::HelpPlugin,
         playtest::PlaytestPlugin,
         remote::RemoteControlPlugin(options),
     ))
@@ -867,7 +869,16 @@ fn setup(mut commands: Commands) {
         ))
         .id();
     lighting::configure_camera(&mut commands.entity(camera), &pack::get().lighting);
-    commands.spawn((EditorHelp,label("Hold Tab for props  /  Drag to select floor  /  Click wall to select  /  Right-click deselect\n1-9 switch floor\nH show all floors  /  Esc deselect / cancel  /  Delete restore plain wall\nWASD pan  /  Q E orbit  /  wheel zoom  /  Home reset\nCtrl/Cmd+Z undo", 16.), Node { position_type: PositionType::Absolute, left: px(18.), bottom: px(20.), ..default() }));
+    commands.spawn((
+        EditorHelp,
+        label("Help [F1]", 16.),
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(18.),
+            bottom: px(20.),
+            ..default()
+        },
+    ));
     commands.spawn((
         InspectorPart,
         Node {
@@ -1017,6 +1028,7 @@ struct EditorCamera;
 
 #[allow(clippy::too_many_arguments)]
 fn navigate(
+    help: Option<Res<help_menu::HelpMenu>>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
@@ -1027,7 +1039,7 @@ fn navigate(
     play: Res<playtest::Playtest>,
     mut camera: Single<(&mut Transform, &mut Projection), With<EditorCamera>>,
 ) {
-    if play.active || keys.pressed(KeyCode::Tab) {
+    if !help_menu::allows_input(help) || play.active || keys.pressed(KeyCode::Tab) {
         wheel.clear();
         return;
     }
@@ -1264,6 +1276,7 @@ fn rebuild(
 
 #[allow(clippy::too_many_arguments)]
 fn edit(
+    help: Option<Res<help_menu::HelpMenu>>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     window: Single<&Window>,
@@ -1275,7 +1288,8 @@ fn edit(
     view: Res<View>,
     mut wheel: MessageReader<MouseWheel>,
 ) {
-    if play.active {
+    if !help_menu::allows_input(help) || play.active {
+        wheel.clear();
         return;
     }
     room_tool.prop_preview = None;

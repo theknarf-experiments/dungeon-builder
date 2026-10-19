@@ -1,5 +1,5 @@
 use crate::{
-    Editor, EditorHelp, RoomTool, View, label,
+    Editor, RoomTool, View, label,
     physics::{Character, CollisionWorld, EYE_HEIGHT},
     rooms::Edge,
     walls,
@@ -20,11 +20,20 @@ impl Plugin for PlaytestPlugin {
             .add_systems(Startup, setup_ui)
             .add_systems(
                 Update,
-                (control_mode, look, camera_follow, door_visuals, update_help)
+                (
+                    control_mode.run_if(crate::help_menu::allows_input),
+                    look.run_if(crate::help_menu::allows_input),
+                    camera_follow,
+                    door_visuals,
+                    update_help,
+                )
                     .chain()
                     .before(crate::navigate),
             )
-            .add_systems(FixedUpdate, step_player);
+            .add_systems(
+                FixedUpdate,
+                step_player.run_if(crate::help_menu::allows_input),
+            );
     }
 }
 
@@ -365,20 +374,13 @@ fn door_visuals(
 
 fn update_help(
     play: Res<Playtest>,
-    mut help: Single<&mut Text, (With<EditorHelp>, Without<PlayButton>)>,
     mut button: Single<&mut Text, With<PlayButton>>,
     mut crosshair: Single<&mut Node, With<Crosshair>>,
 ) {
     if play.active {
-        help.0="WASD move / Mouse look / Space jump / Shift sprint\nE open / close door / R respawn / Esc return to editor".into();
         button.0 = "Return to editor [Esc]".into();
         crosshair.display = Display::Flex;
     } else {
-        help.0="Drag to select floor / Click wall / Right-click deselect\n1-9 switch floor / T stair type / X cut corner\nH show all floors\nWASD pan / Q E orbit / wheel zoom / Ctrl+Z undo\nF free camera: WASD fly / Q E down up / arrows or right-drag look".into();
-        if !play.notice.is_empty() {
-            help.0.push('\n');
-            help.0.push_str(&play.notice);
-        }
         button.0 = "Playtest [F5]".into();
         crosshair.display = Display::None;
     }

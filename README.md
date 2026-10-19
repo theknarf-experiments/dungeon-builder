@@ -18,6 +18,9 @@ Run the Bevy game with `cargo run` (requires Rust 1.97.1 or newer).
 Commit `Cargo.lock` to keep dependency resolution reproducible.
 
 
+Press **F1** or click **Help [F1]** in the bottom-left corner for the controls
+reference. **F1**, **Esc**, or clicking outside the menu closes it.
+
 ## Placing props
 
 Hold **Tab** to open the full-screen **Props** gallery. Each card shows a rendered
