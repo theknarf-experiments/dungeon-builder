@@ -1,7 +1,7 @@
 //! Contextual stair style selection, in the stair inspector where the floor
 //! type list appears for plain floor.
 use crate::*;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct Picker(pub(crate) usize);
 pub(crate) const HEADER: usize = usize::MAX;
 pub fn height() -> f32 {
@@ -9,18 +9,17 @@ pub fn height() -> f32 {
 }
 pub fn setup(mut commands: Commands, panel: Single<Entity, With<FloorPanelBackground>>) {
     for row in (0..StairStyle::count()).chain([HEADER]) {
-        commands.spawn((
-            ChildOf(*panel),
-            Picker(row),
-            label("", 15.),
+        commands.spawn_scene(bsn! {
+            ChildOf({*panel})
+            Picker(row)
+            @ui_label("", 15.)
             Node {
                 position_type: PositionType::Absolute,
                 right: px(18.),
                 width: px(INSPECTOR_WIDTH - 36.),
                 display: Display::None,
-                ..default()
-            },
-        ));
+            }
+        });
     }
 }
 /// Applies the style of the row under `cursor`; true when the level changed.

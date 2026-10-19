@@ -5,25 +5,25 @@ use bevy::{
     render::render_resource::TextureFormat,
     window::{CursorIcon, SystemCursorIcon},
 };
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct Panel;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct Card(pub usize);
 #[derive(Component)]
 pub(crate) struct ThumbnailCamera(usize);
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct ScrollLabel;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct ThumbnailImage(usize);
 #[derive(Component)]
 pub(crate) struct ThumbnailModel;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct SelectedPanel;
 #[derive(Component)]
 pub(crate) struct SelectedName;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct ControlLabel(bool);
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct ControlThumb(bool);
 pub const SELECTED_HEIGHT: f32 = 292.;
 
@@ -142,9 +142,9 @@ pub fn selected_click(editor: &mut Editor, tool: &mut RoomTool, cursor: Vec2, wi
 }
 pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMut<Assets<Image>>) {
     let panel = commands
-        .spawn((
-            Panel,
-            GlobalZIndex(100),
+        .spawn_scene(bsn! {
+            Panel
+            GlobalZIndex(100)
             Node {
                 position_type: PositionType::Absolute,
                 left: px(0.),
@@ -152,44 +152,37 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
                 width: percent(100.),
                 height: percent(100.),
                 display: Display::None,
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.035, 0.045, 0.065)),
-        ))
+            }
+            BackgroundColor(Color::srgb(0.035, 0.045, 0.065))
+            Children [
+                @ui_label("PROPS", 24.)
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(24.),
+                    top: px(24.),
+                }
+                --
+                ScrollLabel
+                @ui_label("", 16.)
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(24.),
+                    top: px(30.),
+                }
+            ]
+        })
         .id();
-    commands.spawn((
-        ChildOf(panel),
-        label("PROPS", 24.),
-        Node {
-            position_type: PositionType::Absolute,
-            left: px(24.),
-            top: px(24.),
-            ..default()
-        },
-    ));
-    commands.spawn((
-        ChildOf(panel),
-        ScrollLabel,
-        label("", 16.),
-        Node {
-            position_type: PositionType::Absolute,
-            right: px(24.),
-            top: px(30.),
-            ..default()
-        },
-    ));
     let viewport = commands
-        .spawn((
-            ChildOf(panel),
+        .spawn_scene(bsn! {
+            ChildOf(panel)
             Node {
                 position_type: PositionType::Absolute,
                 top: px(TOP),
                 bottom: px(PADDING),
                 width: percent(100.),
                 overflow: Overflow::clip(),
-                ..default()
-            },
-        ))
+            }
+        })
         .id();
     for (kind, def) in props::types().iter().enumerate() {
         let anchor = Vec3::new(10000. + kind as f32 * 40., 10000., 0.);
@@ -264,46 +257,43 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
             format!("{} (missing)", def.label)
         };
         let card = commands
-            .spawn((
-                ChildOf(viewport),
-                Card(kind),
+            .spawn_scene(bsn! {
+                ChildOf(viewport)
+                Card(kind)
                 Node {
                     position_type: PositionType::Absolute,
                     border: UiRect::all(px(2.)),
-                    ..default()
-                },
-                BorderColor::all(Color::srgb(0.18, 0.23, 0.3)),
-                BackgroundColor(Color::srgb(0.065, 0.08, 0.115)),
-            ))
+                }
+                BorderColor::all(Color::srgb(0.18, 0.23, 0.3))
+                BackgroundColor(Color::srgb(0.065, 0.08, 0.115))
+            })
             .id();
         if let Some(image) = image {
-            commands.spawn((
-                ChildOf(card),
-                ThumbnailImage(kind),
-                ImageNode::new(image),
+            commands.spawn_scene(bsn! {
+                ChildOf(card)
+                ThumbnailImage(kind)
+                ImageNode { image: image }
                 Node {
                     position_type: PositionType::Absolute,
                     width: px(1.),
                     height: px(1.),
-                    ..default()
-                },
-            ));
+                }
+            });
         }
-        commands.spawn((
-            ChildOf(card),
-            label(&name, 17.),
+        commands.spawn_scene(bsn! {
+            ChildOf(card)
+            @ui_label(&name, 17.)
             Node {
                 position_type: PositionType::Absolute,
                 left: px(12.),
                 bottom: px(12.),
-                ..default()
-            },
-        ));
+            }
+        });
     }
     let selected = commands
-        .spawn((
-            SelectedPanel,
-            GlobalZIndex(20),
+        .spawn_scene(bsn! {
+            SelectedPanel
+            GlobalZIndex(20)
             Node {
                 position_type: PositionType::Absolute,
                 right: px(0.),
@@ -311,10 +301,9 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
                 width: px(INSPECTOR_WIDTH),
                 height: px(SELECTED_HEIGHT),
                 display: Display::None,
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.065, 0.08, 0.115)),
-        ))
+            }
+            BackgroundColor(Color::srgb(0.065, 0.08, 0.115))
+        })
         .id();
     for (text, y, marker) in [
         ("", 18., true),
@@ -322,69 +311,64 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
         ("Drag sliders; +/- to adjust", 260., false),
         ("Remove prop [Backspace]", 100., false),
     ] {
-        let mut row = commands.spawn((
-            ChildOf(selected),
-            label(text, 15.),
+        let mut row = commands.spawn_scene(bsn! {
+            ChildOf(selected)
+            @ui_label(text, 15.)
             Node {
                 position_type: PositionType::Absolute,
                 left: px(18.),
                 top: px(y),
-                ..default()
-            },
-        ));
+            }
+        });
         if marker {
             row.insert(SelectedName);
         }
     }
     for (rotation, y) in [(true, 148.), (false, 196.)] {
         for (text, x) in [("-", 18.), ("+", INSPECTOR_WIDTH - 30.)] {
-            commands.spawn((
-                ChildOf(selected),
-                label(text, 18.),
+            commands.spawn_scene(bsn! {
+                ChildOf(selected)
+                @ui_label(text, 18.)
                 Node {
                     position_type: PositionType::Absolute,
                     left: px(x),
                     top: px(y),
-                    ..default()
-                },
-            ));
+                }
+            });
         }
-        commands.spawn((
-            ChildOf(selected),
-            ControlLabel(rotation),
-            label("", 15.),
+        commands.spawn_scene(bsn! {
+            ChildOf(selected)
+            ControlLabel(rotation)
+            @ui_label("", 15.)
             Node {
                 position_type: PositionType::Absolute,
                 left: px(58.),
                 top: px(y),
-                ..default()
-            },
-        ));
-        commands.spawn((
-            ChildOf(selected),
+            }
+        });
+        commands.spawn_scene(bsn! {
+            ChildOf(selected)
             Node {
                 position_type: PositionType::Absolute,
                 left: px(48.),
                 top: px(y + 28.),
                 width: px(INSPECTOR_WIDTH - 96.),
                 height: px(4.),
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.22, 0.28, 0.36)),
-        ));
-        commands.spawn((
-            ChildOf(selected),
-            ControlThumb(rotation),
+            }
+            BackgroundColor(Color::srgb(0.22, 0.28, 0.36))
+        });
+        commands.spawn_scene(bsn! {
+            ChildOf(selected)
+            ControlThumb(rotation)
             Node {
                 position_type: PositionType::Absolute,
                 left: px(48.),
                 top: px(y + 24.),
                 width: px(8.),
                 height: px(12.),
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.4, 0.8, 1.)),
-        ));
+            }
+            BackgroundColor(Color::srgb(0.4, 0.8, 1.))
+        });
     }
 }
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -559,28 +543,32 @@ mod tests {
     #[test]
     fn each_prop_has_an_isolated_render_target_and_named_card_and_cameras_pause_when_closed() {
         let mut app = App::new();
-        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-            .init_asset::<WorldAsset>()
-            .init_resource::<Assets<Image>>()
-            .insert_resource(Editor {
-                spawn: None,
-                height: 0,
-                undo: vec![],
-                rooms: BTreeSet::new(),
-                regions: vec![],
-                walls: Default::default(),
-                stairs: BTreeSet::new(),
-                floors: Default::default(),
-                props: vec![],
-                status: String::new(),
-            })
-            .insert_resource(RoomTool {
-                props_open: true,
-                ..default()
-            })
-            .init_resource::<playtest::Playtest>()
-            .add_systems(Startup, setup)
-            .add_systems(Update, (update, model_layers).chain());
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<WorldAsset>()
+        .init_resource::<Assets<Image>>()
+        .insert_resource(Editor {
+            spawn: None,
+            height: 0,
+            undo: vec![],
+            rooms: BTreeSet::new(),
+            regions: vec![],
+            walls: Default::default(),
+            stairs: BTreeSet::new(),
+            floors: Default::default(),
+            props: vec![],
+            status: String::new(),
+        })
+        .insert_resource(RoomTool {
+            props_open: true,
+            ..default()
+        })
+        .init_resource::<playtest::Playtest>()
+        .add_systems(Startup, setup)
+        .add_systems(Update, (update, model_layers).chain());
         app.world_mut().spawn(Window::default());
         app.update();
         let mut cameras = app

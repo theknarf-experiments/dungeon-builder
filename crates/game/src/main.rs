@@ -830,17 +830,17 @@ impl Default for View {
 struct Placed(f32);
 #[derive(Component)]
 struct WallHighlight;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct InspectorPart;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct VariantRow(usize);
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct VariantPager;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct FloorInspectorPart;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct FloorPanelBackground;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct FloorSummary;
 #[derive(Component)]
 struct FloorActionLabel(FloorAction);
@@ -849,18 +849,16 @@ struct FloorHighlight;
 /// The text span showing the selected cell's corner in the floor inspector.
 #[derive(Component)]
 struct CornerState;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct EditorHelp;
 
-fn label(text: &str, size: f32) -> (Text, TextFont, TextColor) {
-    (
-        Text::new(text),
-        TextFont {
-            font_size: bevy::text::FontSize::Px(size),
-            ..default()
-        },
-        TextColor(Color::srgb(0.83, 0.87, 0.93)),
-    )
+/// Shared text scene; callers can patch layout without repeating typography.
+fn ui_label(text: &str, size: f32) -> impl Scene {
+    bsn! {
+        Text(text)
+        TextFont { font_size: bevy::text::FontSize::Px(size) }
+        TextColor(Color::srgb(0.83, 0.87, 0.93))
+    }
 }
 
 fn setup(mut commands: Commands) {
@@ -873,18 +871,17 @@ fn setup(mut commands: Commands) {
         ))
         .id();
     lighting::configure_camera(&mut commands.entity(camera), &pack::get().lighting);
-    commands.spawn((
-        EditorHelp,
-        label("Help [F1]", 16.),
+    commands.spawn_scene(bsn! {
+        EditorHelp
+        @ui_label("Help [F1]", 16.)
         Node {
             position_type: PositionType::Absolute,
             left: px(18.),
             bottom: px(20.),
-            ..default()
-        },
-    ));
-    commands.spawn((
-        InspectorPart,
+        }
+    });
+    commands.spawn_scene(bsn! {
+        InspectorPart
         Node {
             position_type: PositionType::Absolute,
             right: px(0.),
@@ -892,55 +889,51 @@ fn setup(mut commands: Commands) {
             width: px(INSPECTOR_WIDTH),
             height: px(410.),
             display: Display::None,
-            ..default()
-        },
-        BackgroundColor(Color::srgb(0.065, 0.08, 0.115)),
-    ));
-    commands.spawn((
-        InspectorPart,
-        label("SELECTED WALL", 16.),
+        }
+        BackgroundColor(Color::srgb(0.065, 0.08, 0.115))
+    });
+    commands.spawn_scene(bsn! {
+        InspectorPart
+        @ui_label("SELECTED WALL", 16.)
         Node {
             position_type: PositionType::Absolute,
             right: px(18.),
             top: px(INSPECTOR_TOP + 18.),
             width: px(INSPECTOR_WIDTH - 36.),
             display: Display::None,
-            ..default()
-        },
-    ));
+        }
+    });
     for row in 0..OPTIONS_PER_PAGE {
-        commands.spawn((
-            InspectorPart,
-            VariantRow(row),
-            label("", 15.),
+        commands.spawn_scene(bsn! {
+            InspectorPart
+            VariantRow(row)
+            @ui_label("", 15.)
             Node {
                 position_type: PositionType::Absolute,
                 right: px(18.),
                 top: px(INSPECTOR_TOP + 58. + row as f32 * 28.),
                 width: px(INSPECTOR_WIDTH - 36.),
                 display: Display::None,
-                ..default()
-            },
-        ));
+            }
+        });
     }
-    commands.spawn((
-        InspectorPart,
-        VariantPager,
-        label("", 15.),
+    commands.spawn_scene(bsn! {
+        InspectorPart
+        VariantPager
+        @ui_label("", 15.)
         Node {
             position_type: PositionType::Absolute,
             right: px(18.),
             top: px(INSPECTOR_TOP + 360.),
             width: px(INSPECTOR_WIDTH - 36.),
             display: Display::None,
-            ..default()
-        },
-    ));
+        }
+    });
     let floor_panel = commands
-        .spawn((
-            FloorInspectorPart,
-            FloorPanelBackground,
-            GlobalZIndex(20),
+        .spawn_scene(bsn! {
+            FloorInspectorPart
+            FloorPanelBackground
+            GlobalZIndex(20)
             Node {
                 position_type: PositionType::Absolute,
                 right: px(0.),
@@ -948,41 +941,38 @@ fn setup(mut commands: Commands) {
                 width: px(INSPECTOR_WIDTH),
                 height: px(180.),
                 display: Display::None,
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.065, 0.08, 0.115)),
-        ))
+            }
+            BackgroundColor(Color::srgb(0.065, 0.08, 0.115))
+        })
         .id();
-    commands.spawn((
-        ChildOf(floor_panel),
-        FloorInspectorPart,
-        FloorSummary,
-        label("", 15.),
+    commands.spawn_scene(bsn! {
+        ChildOf(floor_panel)
+        FloorInspectorPart
+        FloorSummary
+        @ui_label("", 15.)
         Node {
             position_type: PositionType::Absolute,
             right: px(18.),
             top: px(INSPECTOR_TOP + 18.),
             width: px(INSPECTOR_WIDTH - 36.),
             display: Display::None,
-            ..default()
-        },
-    ));
+        }
+    });
     for (row, action) in FloorAction::ALL.into_iter().enumerate() {
         commands
-            .spawn((
-                ChildOf(floor_panel),
-                FloorInspectorPart,
-                FloorActionLabel(action),
-                label("", 16.),
+            .spawn_scene(bsn! {
+                ChildOf(floor_panel)
+                FloorInspectorPart
+                @ui_label("", 16.)
                 Node {
                     position_type: PositionType::Absolute,
                     right: px(18.),
                     top: px(INSPECTOR_TOP + FLOOR_ACTION_TOP + row as f32 * 36.),
                     width: px(INSPECTOR_WIDTH - 36.),
                     display: Display::None,
-                    ..default()
-                },
-            ))
+                }
+            })
+            .insert(FloorActionLabel(action))
             .with_children(|parent| {
                 let spans: &[(&str, bool)] = match action {
                     FloorAction::Create => &[("C", true), ("reate room", false)],

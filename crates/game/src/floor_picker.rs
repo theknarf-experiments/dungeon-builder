@@ -1,6 +1,6 @@
 //! Contextual floor type selection.
 use crate::*;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct Picker(usize);
 const HEADER: usize = usize::MAX;
 pub fn height() -> f32 {
@@ -11,18 +11,17 @@ pub fn top(editor: &Editor, selection: FloorSelection) -> f32 {
 }
 pub fn setup(mut commands: Commands, panel: Single<Entity, With<FloorPanelBackground>>) {
     for row in (0..floors::styles().len()).chain([HEADER]) {
-        commands.spawn((
-            ChildOf(*panel),
-            Picker(row),
-            label("", 15.),
+        commands.spawn_scene(bsn! {
+            ChildOf({*panel})
+            Picker(row)
+            @ui_label("", 15.)
             Node {
                 position_type: PositionType::Absolute,
                 right: px(18.),
                 width: px(INSPECTOR_WIDTH - 36.),
                 display: Display::None,
-                ..default()
-            },
-        ));
+            }
+        });
     }
 }
 pub fn click(editor: &mut Editor, tool: &mut RoomTool, cursor: Vec2) -> bool {

@@ -1,8 +1,8 @@
 use crate::{
-    Editor, RoomTool, View, label,
+    Editor, RoomTool, View,
     physics::{Character, CollisionWorld, EYE_HEIGHT},
     rooms::Edge,
-    walls,
+    ui_label, walls,
 };
 use bevy::{
     input::mouse::AccumulatedMouseMotion,
@@ -177,9 +177,9 @@ pub fn toggle_door(
     play.open_doors = open;
     Some(edge)
 }
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct PlayButton;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct Crosshair;
 #[derive(Component)]
 pub struct DoorRoot(pub Edge);
@@ -189,28 +189,26 @@ struct DoorLeaf {
 }
 
 fn setup_ui(mut commands: Commands) {
-    commands.spawn((
-        PlayButton,
-        label("Playtest [F5]", 17.),
+    commands.spawn_scene(bsn! {
+        PlayButton
+        @ui_label("Playtest [F5]", 17.)
         Node {
             position_type: PositionType::Absolute,
             right: px(18.),
             bottom: px(20.),
-            ..default()
-        },
-        GlobalZIndex(10),
-    ));
-    commands.spawn((
-        Crosshair,
-        label("+", 23.),
+        }
+        GlobalZIndex(10)
+    });
+    commands.spawn_scene(bsn! {
+        Crosshair
+        @ui_label("+", 23.)
         Node {
             position_type: PositionType::Absolute,
             left: percent(50),
             top: percent(50),
             display: Display::None,
-            ..default()
-        },
-    ));
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -412,7 +410,11 @@ mod tests {
         editor.apply_floor_action(selection, FloorAction::Create);
         editor.apply_floor_action(selection, FloorAction::Spawn);
         let mut app = App::new();
-        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ));
         app.add_message::<bevy::input::mouse::MouseWheel>();
         app.insert_resource(editor)
             .init_resource::<View>()

@@ -1,5 +1,5 @@
 //! F1 reference menu shared by the editor and playtest.
-use crate::{Overlays, RoomTool, playtest::Playtest};
+use crate::{Overlays, RoomTool, playtest::Playtest, ui_label};
 use bevy::{
     feathers::{controls::FeathersButton, theme::ThemedText},
     input::{
@@ -101,14 +101,6 @@ fn control(
     }
 }
 
-fn help_label(text: &str, size: f32) -> impl Scene {
-    bsn! {
-        Text(text)
-        TextFont { font_size: bevy::text::FontSize::Px(size) }
-        TextColor(Color::srgb(0.83, 0.87, 0.93))
-    }
-}
-
 fn setup(mut commands: Commands) {
     let backdrop = commands
         .spawn_scene(bsn! {
@@ -150,7 +142,7 @@ fn setup(mut commands: Commands) {
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
             }
-            Children [ @help_label("HELP", 23.) ]
+            Children [ @ui_label("HELP", 23.) ]
         })
         .id();
     // Feathers resolves its embedded font asynchronously.
@@ -254,10 +246,10 @@ fn setup(mut commands: Commands) {
                 ChildOf(section)
                 Node { column_gap: px(12.) }
                 Children [
-                    @help_label(key, 12.)
+                    @ui_label(key, 12.)
                     Node { width: px(112.), flex_shrink: 0. }
                     --
-                    @help_label(action, 12.)
+                    @ui_label(action, 12.)
                     Node { flex_grow: 1., min_width: px(0.) }
                 ]
             });
@@ -266,7 +258,7 @@ fn setup(mut commands: Commands) {
     commands.spawn_scene(bsn! {
         ChildOf(dialog)
         Notice
-        @help_label("F1 or Esc to close  /  Scroll for more", 12.)
+        @ui_label("F1 or Esc to close  /  Scroll for more", 12.)
         Node {
             padding: UiRect::axes(px(24.), px(16.)),
             flex_shrink: 0.,
