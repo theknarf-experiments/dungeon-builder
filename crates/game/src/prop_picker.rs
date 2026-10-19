@@ -140,6 +140,86 @@ pub fn selected_click(editor: &mut Editor, tool: &mut RoomTool, cursor: Vec2, wi
     }
     false
 }
+/// One gallery card, with a thumbnail only when the model can be loaded.
+fn prop_card(kind: usize, name: &str, image: Option<Handle<Image>>) -> impl Scene {
+    let thumbnail = image.map(|image| {
+        bsn_list! {
+            ThumbnailImage(kind)
+            ImageNode { image: image }
+            Node {
+                position_type: PositionType::Absolute,
+                width: px(1.),
+                height: px(1.),
+            }
+        }
+    });
+    bsn! {
+        Card(kind)
+        Node {
+            position_type: PositionType::Absolute,
+            border: UiRect::all(px(2.)),
+        }
+        BorderColor::all(Color::srgb(0.18, 0.23, 0.3))
+        BackgroundColor(Color::srgb(0.065, 0.08, 0.115))
+        Children [
+            {thumbnail}
+            --
+            @ui_label(name, 17.)
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(12.),
+                bottom: px(12.),
+            }
+        ]
+    }
+}
+
+/// Flat siblings preserve the inspector's absolute slider hit regions.
+fn prop_controls(rotation: bool, y: f32) -> impl SceneList {
+    bsn_list! {
+        @ui_label("-", 18.)
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(18.),
+            top: px(y),
+        }
+        --
+        @ui_label("+", 18.)
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(INSPECTOR_WIDTH - 30.),
+            top: px(y),
+        }
+        --
+        ControlLabel(rotation)
+        @ui_label("", 15.)
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(58.),
+            top: px(y),
+        }
+        --
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(48.),
+            top: px(y + 28.),
+            width: px(INSPECTOR_WIDTH - 96.),
+            height: px(4.),
+        }
+        BackgroundColor(Color::srgb(0.22, 0.28, 0.36))
+        --
+        ControlThumb(rotation)
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(48.),
+            top: px(y + 24.),
+            width: px(8.),
+            height: px(12.),
+        }
+        BackgroundColor(Color::srgb(0.4, 0.8, 1.))
+    }
+}
+
 pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMut<Assets<Image>>) {
     let panel = commands
         .spawn_scene(bsn! {
@@ -256,38 +336,9 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
         } else {
             format!("{} (missing)", def.label)
         };
-        let card = commands
-            .spawn_scene(bsn! {
-                ChildOf(viewport)
-                Card(kind)
-                Node {
-                    position_type: PositionType::Absolute,
-                    border: UiRect::all(px(2.)),
-                }
-                BorderColor::all(Color::srgb(0.18, 0.23, 0.3))
-                BackgroundColor(Color::srgb(0.065, 0.08, 0.115))
-            })
-            .id();
-        if let Some(image) = image {
-            commands.spawn_scene(bsn! {
-                ChildOf(card)
-                ThumbnailImage(kind)
-                ImageNode { image: image }
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: px(1.),
-                    height: px(1.),
-                }
-            });
-        }
         commands.spawn_scene(bsn! {
-            ChildOf(card)
-            @ui_label(&name, 17.)
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(12.),
-                bottom: px(12.),
-            }
+            ChildOf(viewport)
+            @prop_card(kind, &name, image)
         });
     }
     let selected = commands
@@ -303,6 +354,11 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
                 display: Display::None,
             }
             BackgroundColor(Color::srgb(0.065, 0.08, 0.115))
+            Children [
+                {prop_controls(true, 148.)}
+                --
+                {prop_controls(false, 196.)}
+            ]
         })
         .id();
     for (text, y, marker) in [
@@ -323,52 +379,6 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
         if marker {
             row.insert(SelectedName);
         }
-    }
-    for (rotation, y) in [(true, 148.), (false, 196.)] {
-        for (text, x) in [("-", 18.), ("+", INSPECTOR_WIDTH - 30.)] {
-            commands.spawn_scene(bsn! {
-                ChildOf(selected)
-                @ui_label(text, 18.)
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(x),
-                    top: px(y),
-                }
-            });
-        }
-        commands.spawn_scene(bsn! {
-            ChildOf(selected)
-            ControlLabel(rotation)
-            @ui_label("", 15.)
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(58.),
-                top: px(y),
-            }
-        });
-        commands.spawn_scene(bsn! {
-            ChildOf(selected)
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(48.),
-                top: px(y + 28.),
-                width: px(INSPECTOR_WIDTH - 96.),
-                height: px(4.),
-            }
-            BackgroundColor(Color::srgb(0.22, 0.28, 0.36))
-        });
-        commands.spawn_scene(bsn! {
-            ChildOf(selected)
-            ControlThumb(rotation)
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(48.),
-                top: px(y + 24.),
-                width: px(8.),
-                height: px(12.),
-            }
-            BackgroundColor(Color::srgb(0.4, 0.8, 1.))
-        });
     }
 }
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]

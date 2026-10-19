@@ -842,12 +842,12 @@ struct FloorInspectorPart;
 struct FloorPanelBackground;
 #[derive(Component, Clone, Default)]
 struct FloorSummary;
-#[derive(Component)]
+#[derive(Component, Clone)]
 struct FloorActionLabel(FloorAction);
 #[derive(Component)]
 struct FloorHighlight;
 /// The text span showing the selected cell's corner in the floor inspector.
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct CornerState;
 #[derive(Component, Clone, Default)]
 struct EditorHelp;
@@ -858,6 +858,49 @@ fn ui_label(text: &str, size: f32) -> impl Scene {
         Text(text)
         TextFont { font_size: bevy::text::FontSize::Px(size) }
         TextColor(Color::srgb(0.83, 0.87, 0.93))
+    }
+}
+
+/// Rich action text, including optional shortcuts and the live corner state.
+fn floor_action_caption(action: FloorAction) -> impl Scene {
+    let spans: &[(&str, bool)] = match action {
+        FloorAction::Create => &[("C", true), ("reate room", false)],
+        FloorAction::Remove => &[("Remove cells [", false), ("Backspace", true), ("]", false)],
+        FloorAction::Spawn => &[("Set spawn point", false)],
+        FloorAction::ClearSpawn => &[("Remove spawn point", false)],
+        FloorAction::Stairs => &[("Turn into stairs", false)],
+        FloorAction::Floor => &[("Turn into floor", false)],
+        FloorAction::RotateLeft => &[("Rotate stairs left", false)],
+        FloorAction::RotateRight => &[("Rotate stairs right [", false), ("R", true), ("]", false)],
+        FloorAction::Corner => &[("Cut corner [", false), ("X", true), ("]: ", false)],
+    };
+    let spans = spans
+        .iter()
+        .map(|&(text, underline)| {
+            let marker = FloorActionLabel(action);
+            let decoration = underline.then_some(bsn! { bevy::text::Underline });
+            bsn! {
+                TextSpan(text)
+                marker
+                TextFont { font_size: bevy::text::FontSize::Px(16.) }
+                @{decoration}
+            }
+        })
+        .collect::<Vec<_>>();
+    let corner = (action == FloorAction::Corner).then(|| {
+        let marker = FloorActionLabel(action);
+        bsn_list! {
+            TextSpan("none")
+            marker
+            CornerState
+            TextFont { font_size: bevy::text::FontSize::Px(16.) }
+        }
+    });
+    let marker = FloorActionLabel(action);
+    bsn! {
+        @ui_label("", 16.)
+        marker
+        Children [ {spans} -- {corner} ]
     }
 }
 
@@ -959,61 +1002,18 @@ fn setup(mut commands: Commands) {
         }
     });
     for (row, action) in FloorAction::ALL.into_iter().enumerate() {
-        commands
-            .spawn_scene(bsn! {
-                ChildOf(floor_panel)
-                FloorInspectorPart
-                @ui_label("", 16.)
-                Node {
-                    position_type: PositionType::Absolute,
-                    right: px(18.),
-                    top: px(INSPECTOR_TOP + FLOOR_ACTION_TOP + row as f32 * 36.),
-                    width: px(INSPECTOR_WIDTH - 36.),
-                    display: Display::None,
-                }
-            })
-            .insert(FloorActionLabel(action))
-            .with_children(|parent| {
-                let spans: &[(&str, bool)] = match action {
-                    FloorAction::Create => &[("C", true), ("reate room", false)],
-                    FloorAction::Remove => {
-                        &[("Remove cells [", false), ("Backspace", true), ("]", false)]
-                    }
-                    FloorAction::Spawn => &[("Set spawn point", false)],
-                    FloorAction::ClearSpawn => &[("Remove spawn point", false)],
-                    FloorAction::Stairs => &[("Turn into stairs", false)],
-                    FloorAction::Floor => &[("Turn into floor", false)],
-                    FloorAction::RotateLeft => &[("Rotate stairs left", false)],
-                    FloorAction::RotateRight => {
-                        &[("Rotate stairs right [", false), ("R", true), ("]", false)]
-                    }
-                    FloorAction::Corner => &[("Cut corner [", false), ("X", true), ("]: ", false)],
-                };
-                for &(text, underline) in spans {
-                    let mut span = parent.spawn((
-                        TextSpan::new(text),
-                        FloorActionLabel(action),
-                        TextFont {
-                            font_size: bevy::text::FontSize::Px(16.),
-                            ..default()
-                        },
-                    ));
-                    if underline {
-                        span.insert(bevy::text::Underline);
-                    }
-                }
-                if action == FloorAction::Corner {
-                    parent.spawn((
-                        TextSpan::new("none"),
-                        FloorActionLabel(action),
-                        CornerState,
-                        TextFont {
-                            font_size: bevy::text::FontSize::Px(16.),
-                            ..default()
-                        },
-                    ));
-                }
-            });
+        commands.spawn_scene(bsn! {
+            ChildOf(floor_panel)
+            FloorInspectorPart
+            @floor_action_caption(action)
+            Node {
+                position_type: PositionType::Absolute,
+                right: px(18.),
+                top: px(INSPECTOR_TOP + FLOOR_ACTION_TOP + row as f32 * 36.),
+                width: px(INSPECTOR_WIDTH - 36.),
+                display: Display::None,
+            }
+        });
     }
 }
 
@@ -2006,6 +2006,48 @@ fn update_inspector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_caption_scenes_preserve_shortcuts_and_live_corner_text() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ));
+        for (action, caption, shortcut) in [
+            (FloorAction::Create, "Create room", "C"),
+            (FloorAction::Remove, "Remove cells [Backspace]", "Backspace"),
+            (FloorAction::Corner, "Cut corner [X]: none", "X"),
+        ] {
+            let root = app
+                .world_mut()
+                .spawn_scene(floor_action_caption(action))
+                .unwrap()
+                .id();
+            let world = app.world();
+            let children = world.get::<Children>(root).unwrap();
+            let text: String = children
+                .iter()
+                .map(|child| world.get::<TextSpan>(child).unwrap().0.as_str())
+                .collect();
+            assert_eq!(text, caption);
+            let underlined: String = children
+                .iter()
+                .filter(|child| world.get::<bevy::text::Underline>(*child).is_some())
+                .map(|child| world.get::<TextSpan>(child).unwrap().0.as_str())
+                .collect();
+            assert_eq!(underlined, shortcut);
+            for child in children.iter() {
+                assert!(world.get::<FloorActionLabel>(child).unwrap().0 == action);
+            }
+            let corners: Vec<_> = children
+                .iter()
+                .filter(|child| world.get::<CornerState>(*child).is_some())
+                .collect();
+            assert_eq!(corners.len(), usize::from(action == FloorAction::Corner));
+        }
+    }
 
     fn empty_editor() -> Editor {
         Editor {
