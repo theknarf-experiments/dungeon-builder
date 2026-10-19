@@ -22,7 +22,10 @@ pub fn kind(id: &str) -> usize {
 pub struct Prop {
     pub kind: usize,
     pub position: [f32; 3],
-    pub rotation: u8,
+    /// Rotation about Y in fractional quarter turns (1.0 = 90 degrees).
+    pub rotation: f32,
+    /// Positive uniform scale relative to the authored model.
+    pub scale: f32,
 }
 fn model_bounds(kind: usize) -> Option<Bounds> {
     crate::pack::get().prop_bounds(kind)
@@ -30,8 +33,8 @@ fn model_bounds(kind: usize) -> Option<Bounds> {
 fn mount_of(kind: usize) -> Option<WallMount> {
     types().get(kind).and_then(|def| def.mount)
 }
-fn quarter_turns(rotation: u8) -> Quat {
-    Quat::from_rotation_y(rotation as f32 * std::f32::consts::FRAC_PI_2)
+fn quarter_turns(rotation: f32) -> Quat {
+    Quat::from_rotation_y(rotation * std::f32::consts::FRAC_PI_2)
 }
 /// The storey (a multiple of `floor_step`) at or below world height `y`.
 pub fn floor_level(y: f32) -> f32 {
@@ -76,48 +79,71 @@ impl Prop {
             Vec3::from_array(self.position)
         } else {
             let center = (min + max) * 0.5;
-            let offset = rotation * Vec3::new(center.x, min.y, center.z);
+            let offset = rotation * (Vec3::new(center.x, min.y, center.z) * self.scale);
             Vec3::from_array(self.position) + Vec3::Y * self.lift() - offset
         };
         Some(Placement {
             asset: def.model().into(),
             position: position.to_array(),
             rotation: self.rotation,
+            scale: self.scale,
             role: Role::Prop(self.kind),
             floor: self.floor(),
         })
     }
     pub fn bounds(&self) -> Option<Bounds> {
         let (min, max) = model_bounds(self.kind)?;
-        if self.mount().is_some() {
-            let rotation = quarter_turns(self.rotation);
-            let origin = Vec3::from_array(self.position);
-            let mut lo = Vec3::INFINITY;
-            let mut hi = Vec3::NEG_INFINITY;
-            for corner in [
-                Vec3::new(min.x, min.y, min.z),
-                Vec3::new(max.x, min.y, min.z),
-                Vec3::new(min.x, min.y, max.z),
-                Vec3::new(max.x, min.y, max.z),
-                Vec3::new(min.x, max.y, min.z),
-                Vec3::new(max.x, max.y, min.z),
-                Vec3::new(min.x, max.y, max.z),
-                Vec3::new(max.x, max.y, max.z),
-            ] {
-                let p = origin + rotation * corner;
-                lo = lo.min(p);
-                hi = hi.max(p);
-            }
-            return Some((lo, hi));
+        if self.mount().is_none() {
+            let size = (max - min) * self.scale;
+            let angle = self.rotation * std::f32::consts::FRAC_PI_2;
+            let (sin, cos) = if self.rotation.fract() == 0. {
+                if (self.rotation as i32).rem_euclid(2) == 0 {
+                    (0., 1.)
+                } else {
+                    (1., 0.)
+                }
+            } else {
+                (angle.sin().abs(), angle.cos().abs())
+            };
+            let half = Vec3::new(
+                size.x * cos + size.z * sin,
+                size.y,
+                size.x * sin + size.z * cos,
+            ) * 0.5;
+            let center = Vec3::from_array(self.position) + Vec3::Y * (self.lift() + size.y * 0.5);
+            return Some((center - half, center + half));
         }
-        let size = max - min;
-        let half = if self.rotation.is_multiple_of(2) {
-            size * 0.5
-        } else {
-            Vec3::new(size.z, size.y, size.x) * 0.5
+        let placement = self.placement()?;
+        let transform = Mat4::from_scale_rotation_translation(
+            Vec3::splat(self.scale),
+            quarter_turns(self.rotation),
+            Vec3::from_array(placement.position),
+        );
+        let mut lo = Vec3::INFINITY;
+        let mut hi = Vec3::NEG_INFINITY;
+        for x in [min.x, max.x] {
+            for y in [min.y, max.y] {
+                for z in [min.z, max.z] {
+                    let point = transform.transform_point3(Vec3::new(x, y, z));
+                    lo = lo.min(point);
+                    hi = hi.max(point);
+                }
+            }
+        }
+        Some((lo, hi))
+    }
+    fn contains_top(&self, point: Vec3) -> bool {
+        let Some((min, max)) = model_bounds(self.kind) else {
+            return false;
         };
-        let center = Vec3::from_array(self.position) + Vec3::Y * (self.lift() + size.y * 0.5);
-        Some((center - half, center + half))
+        let Some(placement) = self.placement() else {
+            return false;
+        };
+        let local = quarter_turns(self.rotation).inverse()
+            * (point - Vec3::from_array(placement.position))
+            / self.scale;
+        (min.x - 0.0001..=max.x + 0.0001).contains(&local.x)
+            && (min.z - 0.0001..=max.z + 0.0001).contains(&local.z)
     }
     /// Half extent of the model along a wall running in `axis` (0 = X, 1 = Z)
     /// when facing away from that wall.
@@ -158,13 +184,11 @@ pub fn blocks_spawn(props: &[Prop], cell: Cell) -> bool {
 /// The prop (other than `ignore`) whose top surface a prop centred at `point` rests on.
 fn support_prop(level: &Snapshot, point: Vec3, ignore: Option<usize>) -> Option<usize> {
     level.props.iter().enumerate().find_map(|(i, p)| {
-        if Some(i) == ignore || p.mount().is_some() {
+        if Some(i) == ignore {
             return None;
         }
-        let (min, max) = p.bounds()?;
-        let on_top = (max.y - point.y).abs() < 0.001
-            && (min.x..=max.x).contains(&point.x)
-            && (min.z..=max.z).contains(&point.z);
+        let (_, max) = p.bounds()?;
+        let on_top = (max.y - point.y).abs() < 0.001 && p.contains_top(point);
         on_top.then_some(i)
     })
 }
@@ -173,9 +197,9 @@ pub fn support_at(level: &Snapshot, x: f32, z: f32, floor: f32) -> Option<f32> {
     level
         .props
         .iter()
-        .filter(|p| p.mount().is_none() && p.floor() == floor)
+        .filter(|p| p.floor() == floor)
+        .filter(|p| p.contains_top(Vec3::new(x, 0., z)))
         .filter_map(|p| p.bounds())
-        .filter(|(min, max)| (min.x..=max.x).contains(&x) && (min.z..=max.z).contains(&z))
         .map(|(_, max)| max.y)
         .max_by(f32::total_cmp)
 }
@@ -186,6 +210,9 @@ fn mounted_edge(level: &Snapshot, prop: &Prop, mount: WallMount) -> Result<Edge,
     let floor = prop.floor();
     if (origin.y - mount.height - floor).abs() > 0.001 {
         return Err("Wall props hang at their pack height");
+    }
+    if (prop.rotation - prop.rotation.round()).abs() > 0.001 {
+        return Err("Wall props must face away from their wall");
     }
     let normal = prop.facing();
     let on_wall = origin - normal * mount.inset;
@@ -228,7 +255,9 @@ fn mounted_edge(level: &Snapshot, prop: &Prop, mount: WallMount) -> Result<Edge,
 }
 pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<(), &'static str> {
     if prop.kind >= types().len()
-        || prop.rotation >= 4
+        || !prop.rotation.is_finite()
+        || !prop.scale.is_finite()
+        || prop.scale <= 0.
         || !Vec3::from_array(prop.position).is_finite()
     {
         return Err("Invalid prop");
@@ -318,9 +347,10 @@ pub fn mounted(kind: usize, edge: Edge, room: Cell, along: f32) -> Option<Prop> 
         3
     };
     let mut prop = Prop {
+        scale: 1.,
         kind,
         position: [0., 0., 0.],
-        rotation,
+        rotation: rotation as f32,
     };
     let half = prop.half_along_wall(edge.axis)?;
     let along = along.clamp(
@@ -344,13 +374,14 @@ pub fn mounted(kind: usize, edge: Edge, room: Cell, along: f32) -> Option<Prop> 
 pub fn under_cursor(
     editor: &Editor,
     kind: usize,
-    rotation: u8,
+    rotation: f32,
     origin: Vec3,
     direction: Vec3,
     floor_point: Vec3,
 ) -> Prop {
     let height = editor.height;
     let fallback = Prop {
+        scale: 1.,
         kind,
         position: [floor_point.x, height as f32, floor_point.z],
         rotation,
@@ -384,10 +415,7 @@ pub fn under_cursor(
     let mut best: Option<(f32, Vec3)> = None;
     if direction.y < -1e-6 {
         for p in editor.props.iter().filter(|p| p.floor() == height as f32) {
-            if p.mount().is_some() {
-                continue;
-            }
-            let Some((min, max)) = p.bounds() else {
+            let Some((_, max)) = p.bounds() else {
                 continue;
             };
             let t = (max.y - origin.y) / direction.y;
@@ -395,10 +423,7 @@ pub fn under_cursor(
                 continue;
             }
             let point = origin + direction * t;
-            if (min.x..=max.x).contains(&point.x)
-                && (min.z..=max.z).contains(&point.z)
-                && best.is_none_or(|(best_t, _)| t < best_t)
-            {
+            if p.contains_top(point) && best.is_none_or(|(best_t, _)| t < best_t) {
                 best = Some((t, Vec3::new(point.x, max.y, point.z)));
             }
         }
@@ -408,6 +433,7 @@ pub fn under_cursor(
             kind,
             position: point.to_array(),
             rotation,
+            scale: 1.,
         },
         None => fallback,
     }
@@ -467,8 +493,7 @@ fn outline(gizmos: &mut Gizmos, prop: &Prop, color: Color) {
             Vec3::from_array(prop.position) + Vec3::Y * 0.2,
             Vec3::from_array(prop.position)
                 + Vec3::Y * 0.2
-                + Quat::from_rotation_y(prop.rotation as f32 * std::f32::consts::FRAC_PI_2)
-                    * Vec3::Z,
+                + Quat::from_rotation_y(prop.rotation * std::f32::consts::FRAC_PI_2) * Vec3::Z,
             color,
         );
     }
@@ -494,8 +519,9 @@ pub fn preview(
             if let Some(p) = prop.placement() {
                 *transform = Transform::from_translation(Vec3::from_array(p.position))
                     .with_rotation(Quat::from_rotation_y(
-                        p.rotation as f32 * std::f32::consts::FRAC_PI_2,
-                    ));
+                        p.rotation * std::f32::consts::FRAC_PI_2,
+                    ))
+                    .with_scale(Vec3::splat(p.scale));
                 *visible = Visibility::Inherited;
                 found = true;
             }
@@ -510,9 +536,11 @@ pub fn preview(
         commands.spawn((
             Preview(prop.kind),
             WorldAssetRoot(server.load(crate::pack::get().scene_path(&p.asset))),
-            Transform::from_translation(Vec3::from_array(p.position)).with_rotation(
-                Quat::from_rotation_y(p.rotation as f32 * std::f32::consts::FRAC_PI_2),
-            ),
+            Transform::from_translation(Vec3::from_array(p.position))
+                .with_rotation(Quat::from_rotation_y(
+                    p.rotation * std::f32::consts::FRAC_PI_2,
+                ))
+                .with_scale(Vec3::splat(p.scale)),
             Visibility::Inherited,
         ));
     }
@@ -545,9 +573,10 @@ mod tests {
     }
     fn prop(kind: usize, x: f32, z: f32) -> Prop {
         Prop {
+            scale: 1.,
             kind,
             position: [x, 0., z],
-            rotation: 0,
+            rotation: 0.,
         }
     }
     #[test]
@@ -564,7 +593,7 @@ mod tests {
         );
         let before = e.snapshot();
         let moved = Prop {
-            rotation: 1,
+            rotation: 1.,
             ..prop(kind("barrel_small"), 3.17, 0.29)
         };
         assert!(e.place_prop(moved.clone(), Some(0)));
@@ -720,7 +749,7 @@ mod tests {
         for kind in (0..types().len()).filter(|k| types()[*k].mount.is_none()) {
             for rotation in 0..4 {
                 let p = Prop {
-                    rotation,
+                    rotation: rotation as f32,
                     ..prop(kind, 0.37, -0.29)
                 };
                 let (min, max) = p.bounds().unwrap();
@@ -746,7 +775,7 @@ mod tests {
         // The north wall of cell (0, 0, -1): room is on the +Z side (rotation 0).
         let edge = Edge::side(Cell([0, 0, -1]), 0);
         let prop = mounted(banner, edge, Cell([0, 0, -1]), 0.).unwrap();
-        assert_eq!(prop.rotation, 0);
+        assert_eq!(prop.rotation, 0.);
         assert_eq!(prop.position, [0., 0., -6.]);
         assert_eq!(prop.floor(), 0.);
         assert!(validate(&e.snapshot(), &prop, None).is_ok());
@@ -758,7 +787,7 @@ mod tests {
         for (bad, reason) in [
             (
                 Prop {
-                    rotation: 1,
+                    rotation: 1.,
                     ..prop.clone()
                 },
                 "Wall props face away from their wall",
@@ -779,7 +808,7 @@ mod tests {
             ),
             (
                 Prop {
-                    rotation: 2,
+                    rotation: 2.,
                     ..prop.clone()
                 },
                 "Wall props face into a room",
@@ -792,7 +821,7 @@ mod tests {
         // A torch hangs against the wall face at its pack height, offset along the wall.
         let east = Edge::side(Cell([1, 0, 0]), 1);
         let prop = mounted(torch, east, Cell([1, 0, 0]), 1.).unwrap();
-        assert_eq!(prop.rotation, 3);
+        assert_eq!(prop.rotation, 3.);
         assert!((prop.position[0] - 5.5).abs() < 1e-5);
         assert!((prop.position[1] - 2.6).abs() < 1e-5);
         assert!((prop.position[2] - 1.).abs() < 1e-5);
@@ -811,9 +840,10 @@ mod tests {
         assert!(e.place_prop(table.clone(), None));
         let top = table.bounds().unwrap().1.y;
         let plate = Prop {
+            scale: 1.,
             kind: kind("plate"),
             position: [0.3, top, -0.2],
-            rotation: 0,
+            rotation: 0.,
         };
         assert!(validate(&e.snapshot(), &plate, None).is_ok());
         assert_eq!(plate.floor(), 0.);
@@ -835,7 +865,7 @@ mod tests {
         let preview = under_cursor(
             &e,
             kind("candle"),
-            0,
+            0.,
             Vec3::new(-0.5, 6., 0.5),
             -Vec3::Y,
             Vec3::new(-0.5, 0., 0.5),
@@ -850,6 +880,52 @@ mod tests {
         assert_eq!(e.snapshot(), before);
         assert!(e.remove_prop(0));
         assert!(e.props.is_empty());
+    }
+    #[test]
+    fn wall_shelves_support_props_in_every_direction_and_removal_prunes_the_stack() {
+        for shelf_id in ["shelf_small", "shelf_large"] {
+            for side in 0..4 {
+                let mut e = editor();
+                let room = match side {
+                    0 => Cell([0, 0, -1]),
+                    1 => Cell([1, 0, 0]),
+                    2 => Cell([0, 0, 1]),
+                    _ => Cell([-1, 0, 0]),
+                };
+                let edge = Edge::side(room, side);
+                let shelf = mounted(kind(shelf_id), edge, room, 0.).unwrap();
+                assert!(
+                    e.place_prop(shelf.clone(), None),
+                    "{shelf_id}: {}",
+                    e.status
+                );
+                let (min, max) = shelf.bounds().unwrap();
+                let point = Vec3::new((min.x + max.x) / 2., max.y, (min.z + max.z) / 2.);
+                assert_eq!(support_at(&e.snapshot(), point.x, point.z, 0.), Some(max.y));
+                let item = under_cursor(
+                    &e,
+                    kind("candle"),
+                    0.,
+                    point + Vec3::Y * 5.,
+                    -Vec3::Y,
+                    Vec3::new(point.x, 0., point.z),
+                );
+                assert!((item.position[1] - max.y).abs() < 1e-5);
+                assert!(
+                    e.place_prop(item, None),
+                    "{shelf_id}, side {side}: {}",
+                    e.status
+                );
+                let before = e.snapshot();
+                assert!(e.remove_prop(0));
+                assert!(e.props.is_empty());
+                let snapshot = e.undo.pop().unwrap();
+                e.restore(snapshot);
+                assert_eq!(e.snapshot(), before);
+                assert!(e.convert_wall(edge, crate::walls::style("Open")));
+                assert!(e.props.is_empty());
+            }
+        }
     }
     #[test]
     fn props_block_the_playtest_character_and_removal_clears_collision() {
@@ -873,6 +949,106 @@ mod tests {
         }
         assert!(c.feet.x > 0.5);
     }
+    #[test]
+    fn scaled_free_rotation_keeps_bounds_rendering_and_support_aligned() {
+        let mut e = editor();
+        let p = Prop {
+            scale: 1.4,
+            rotation: 37.5 / 90.,
+            ..prop(kind("table_medium"), 0., 0.)
+        };
+        assert!(e.place_prop(p.clone(), None));
+        let placement = p.placement().unwrap();
+        assert_eq!(placement.rotation, p.rotation);
+        assert_eq!(placement.scale, p.scale);
+        let matrix = Mat4::from_scale_rotation_translation(
+            Vec3::splat(p.scale),
+            quarter_turns(p.rotation),
+            Vec3::from_array(placement.position),
+        );
+        let (model_min, model_max) = model_bounds(p.kind).unwrap();
+        let (min, max) = p.bounds().unwrap();
+        for x in [model_min.x, model_max.x] {
+            for y in [model_min.y, model_max.y] {
+                for z in [model_min.z, model_max.z] {
+                    let point = matrix.transform_point3(Vec3::new(x, y, z));
+                    assert!(point.cmpge(min - Vec3::splat(0.0001)).all());
+                    assert!(point.cmple(max + Vec3::splat(0.0001)).all());
+                }
+            }
+        }
+        assert!((min.y - crate::pack::get().grid.floor_surface).abs() < 0.0001);
+        assert_eq!(support_at(&e.snapshot(), 0., 0., 0.), Some(max.y));
+        // A corner of the rotated AABB is outside the actual tabletop.
+        assert_eq!(
+            support_at(&e.snapshot(), max.x - 0.001, max.z - 0.001, 0.),
+            None
+        );
+        let item = Prop {
+            scale: 0.7,
+            position: [0., max.y, 0.],
+            ..prop(kind("candle"), 0., 0.)
+        };
+        assert!(e.place_prop(item, None));
+        for scale in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                validate(&e.snapshot(), &Prop { scale, ..p.clone() }, Some(0)),
+                Err("Invalid prop")
+            );
+        }
+        assert_eq!(
+            validate(
+                &e.snapshot(),
+                &Prop {
+                    rotation: f32::NAN,
+                    ..p
+                },
+                Some(0)
+            ),
+            Err("Invalid prop")
+        );
+    }
+
+    #[test]
+    fn selected_transform_sliders_preserve_values_when_moving_and_group_drag_undo() {
+        let mut e = editor();
+        assert!(e.place_prop(prop(kind("chest"), 0., 0.), None));
+        let before = e.snapshot();
+        let undo_count = e.undo.len();
+        let mut tool = RoomTool {
+            selected_prop: Some(0),
+            prop_control_drag: Some(160.),
+            ..default()
+        };
+        for x in [70., 85., 93.] {
+            assert!(prop_picker::selected_click(
+                &mut e,
+                &mut tool,
+                Vec2::new(1440. - 300. + x, 160.),
+                1440.
+            ));
+        }
+        assert_eq!(e.undo.len(), undo_count + 1);
+        assert!(e.props[0].rotation.fract() != 0.);
+        tool.prop_control_drag = None;
+        tool.prop_control_recorded = false;
+        assert!(prop_picker::selected_click(
+            &mut e,
+            &mut tool,
+            Vec2::new(1440. - 25., 210.),
+            1440.
+        ));
+        assert!((e.props[0].scale - 1.1).abs() < 0.0001);
+        prop_picker::selected_click(&mut e, &mut tool, Vec2::new(1440. - 220., 68.), 1440.);
+        assert_eq!(tool.prop_rotation, e.props[0].rotation);
+        assert_eq!(tool.prop_scale, e.props[0].scale);
+        let previous = e.undo.pop().unwrap();
+        e.restore(previous);
+        let previous = e.undo.pop().unwrap();
+        e.restore(previous);
+        assert_eq!(e.snapshot(), before);
+    }
+
     #[test]
     fn picker_arms_free_placement_and_selected_prop_controls_preserve_rooms() {
         let mut e = editor();

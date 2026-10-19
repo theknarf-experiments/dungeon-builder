@@ -193,7 +193,8 @@ fn emit(out: &mut Vec<Placement>, asset: &str, position: Vec3, rotation: u8) {
     out.push(Placement {
         asset: asset.into(),
         position: position.to_array(),
-        rotation,
+        rotation: rotation as f32,
+        scale: 1.,
         role: Role::Floor,
         floor: position.y,
     });
@@ -849,7 +850,7 @@ mod tests {
                     let offset = (at - cell.center()).abs();
                     assert!(offset.distance(Vec3::new(1., 0., 1.) * tile / 4.) < 1e-5);
                     if at.distance(quarter) < 1e-5 {
-                        assert_eq!((p.asset.as_str(), p.rotation), (piece, rotation));
+                        assert_eq!((p.asset.as_str(), p.rotation), (piece, rotation as f32));
                     } else {
                         assert!(
                             small.contains(&p.asset) || small_fallback.as_ref() == Some(&p.asset),
@@ -985,7 +986,7 @@ mod tests {
         assert!(
             floors
                 .iter()
-                .all(|p| p.asset == "fixture_floor" && p.rotation == 0)
+                .all(|p| p.asset == "fixture_floor" && p.rotation == 0.)
         );
     }
 }

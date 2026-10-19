@@ -21,7 +21,11 @@ pub(crate) struct ThumbnailModel;
 pub(crate) struct SelectedPanel;
 #[derive(Component)]
 pub(crate) struct SelectedName;
-pub const SELECTED_HEIGHT: f32 = 148.;
+#[derive(Component)]
+pub(crate) struct ControlLabel(bool);
+#[derive(Component)]
+pub(crate) struct ControlThumb(bool);
+pub const SELECTED_HEIGHT: f32 = 292.;
 
 const PADDING: f32 = 24.;
 const GAP: f32 = 16.;
@@ -78,7 +82,8 @@ pub fn choose(tool: &mut RoomTool, cursor: Vec2, size: Vec2) {
     if let Some(kind) = slot_at(cursor, size, scroll_offset(tool, size)) {
         tool.cancel_props();
         tool.placing_prop = Some(kind);
-        tool.prop_rotation = 0;
+        tool.prop_rotation = 0.;
+        tool.prop_scale = 1.;
         tool.selected_floor = None;
         tool.selected_wall = None;
         tool.drag = None;
@@ -93,15 +98,45 @@ pub fn selected_click(editor: &mut Editor, tool: &mut RoomTool, cursor: Vec2, wi
             if cursor.x < width - INSPECTOR_WIDTH / 2. {
                 tool.placing_prop = Some(prop.kind);
                 tool.prop_rotation = prop.rotation;
+                tool.prop_scale = prop.scale;
                 tool.moving_prop = Some(i);
             } else {
-                prop.rotation = (prop.rotation + 1) % 4;
+                prop.rotation = (prop.rotation
+                    + if prop.mount().is_some() { 1. } else { 5. / 90. })
+                .rem_euclid(4.);
                 return editor.place_prop(prop, Some(i));
             }
         }
     } else if (96. ..128.).contains(&cursor.y) {
         tool.cancel_props();
         return editor.remove_prop(i);
+    }
+    if let Some(mut prop) = editor.props.get(i).cloned() {
+        let x = cursor.x - (width - INSPECTOR_WIDTH);
+        if (140. ..184.).contains(&cursor.y) {
+            prop.rotation = if x < 48. {
+                (prop.rotation - 5. / 90.).rem_euclid(4.)
+            } else if x > INSPECTOR_WIDTH - 48. {
+                (prop.rotation + 5. / 90.).rem_euclid(4.)
+            } else {
+                (((x - 48.) / (INSPECTOR_WIDTH - 96.)).clamp(0., 1.) * 4.).rem_euclid(4.)
+            };
+            let changed = editor.place_prop_with_undo(prop, Some(i), !tool.prop_control_recorded);
+            tool.prop_control_recorded |= changed && tool.prop_control_drag.is_some();
+            return changed;
+        }
+        if (188. ..240.).contains(&cursor.y) {
+            prop.scale = if x < 48. {
+                (prop.scale - 0.1).max(0.01)
+            } else if x > INSPECTOR_WIDTH - 48. {
+                prop.scale + 0.1
+            } else {
+                0.1 + ((x - 48.) / (INSPECTOR_WIDTH - 96.)).clamp(0., 1.) * 2.9
+            };
+            let changed = editor.place_prop_with_undo(prop, Some(i), !tool.prop_control_recorded);
+            tool.prop_control_recorded |= changed && tool.prop_control_drag.is_some();
+            return changed;
+        }
     }
     false
 }
@@ -159,9 +194,10 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
     for (kind, def) in props::types().iter().enumerate() {
         let anchor = Vec3::new(10000. + kind as f32 * 40., 10000., 0.);
         let prop = props::Prop {
+            scale: 1.,
             kind,
             position: anchor.to_array(),
-            rotation: 0,
+            rotation: 0.,
         };
         // A prop whose model cannot be read still gets its card, marked missing,
         // without a thumbnail.
@@ -282,7 +318,8 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
         .id();
     for (text, y, marker) in [
         ("", 18., true),
-        ("Move                  Rotate [R]", 60., false),
+        ("Move           Rotate [R]", 60., false),
+        ("Drag sliders; +/- to adjust", 260., false),
         ("Remove prop [Backspace]", 100., false),
     ] {
         let mut row = commands.spawn((
@@ -298,6 +335,56 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
         if marker {
             row.insert(SelectedName);
         }
+    }
+    for (rotation, y) in [(true, 148.), (false, 196.)] {
+        for (text, x) in [("-", 18.), ("+", INSPECTOR_WIDTH - 30.)] {
+            commands.spawn((
+                ChildOf(selected),
+                label(text, 18.),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(x),
+                    top: px(y),
+                    ..default()
+                },
+            ));
+        }
+        commands.spawn((
+            ChildOf(selected),
+            ControlLabel(rotation),
+            label("", 15.),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(58.),
+                top: px(y),
+                ..default()
+            },
+        ));
+        commands.spawn((
+            ChildOf(selected),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(48.),
+                top: px(y + 28.),
+                width: px(INSPECTOR_WIDTH - 96.),
+                height: px(4.),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.22, 0.28, 0.36)),
+        ));
+        commands.spawn((
+            ChildOf(selected),
+            ControlThumb(rotation),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(48.),
+                top: px(y + 24.),
+                width: px(8.),
+                height: px(12.),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.4, 0.8, 1.)),
+        ));
     }
 }
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -357,11 +444,7 @@ pub fn update(
         Display::None
     };
     if let Some(p) = tool.selected_prop.and_then(|i| editor.props.get(i)) {
-        name.0 = format!(
-            "{} / {} degrees",
-            props::types()[p.kind].label,
-            p.rotation as u32 * 90
-        );
+        name.0 = props::types()[p.kind].label.clone();
     }
     scroll_label.0 = if max_scroll(size) > 0. {
         "Scroll to browse props".into()
@@ -399,6 +482,33 @@ pub fn update(
         });
     }
 }
+/// Keep slider values and handles aligned with the selected prop.
+pub fn selected_controls(
+    editor: Res<Editor>,
+    tool: Res<RoomTool>,
+    mut labels: Query<(&ControlLabel, &mut Text)>,
+    mut thumbs: Query<(&ControlThumb, &mut Node)>,
+) {
+    let Some(prop) = tool.selected_prop.and_then(|i| editor.props.get(i)) else {
+        return;
+    };
+    for (control, mut text) in &mut labels {
+        text.0 = if control.0 {
+            format!("Rotation: {:.1} deg", prop.rotation * 90.)
+        } else {
+            format!("Scale: {:.2}x", prop.scale)
+        };
+    }
+    for (control, mut node) in &mut thumbs {
+        let fraction = if control.0 {
+            prop.rotation.rem_euclid(4.) / 4.
+        } else {
+            ((prop.scale - 0.1) / 2.9).clamp(0., 1.)
+        };
+        node.left = px(44. + fraction * (INSPECTOR_WIDTH - 96.));
+    }
+}
+
 /// Render layers are per entity, so newly loaded glTF descendants need the gallery layer too.
 pub fn model_layers(
     mut commands: Commands,

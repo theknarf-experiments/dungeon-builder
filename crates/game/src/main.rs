@@ -139,6 +139,7 @@ fn main() {
             floor_picker::update,
             stair_picker::update,
             prop_picker::update,
+            prop_picker::selected_controls,
             prop_picker::model_layers,
             props::preview,
         )
@@ -151,7 +152,8 @@ fn main() {
 struct Placement {
     asset: String,
     position: [f32; 3],
-    rotation: u8,
+    rotation: f32,
+    scale: f32,
     role: Role,
     /// World-unit floor level the placement belongs to, for floor visibility.
     floor: f32,
@@ -522,15 +524,28 @@ impl Editor {
     }
 
     fn place_prop(&mut self, prop: props::Prop, replacing: Option<usize>) -> bool {
-        if replacing.is_some_and(|i| i >= self.props.len())
-            || props::validate(&self.snapshot(), &prop, replacing).is_err()
-        {
+        self.place_prop_with_undo(prop, replacing, true)
+    }
+
+    fn place_prop_with_undo(
+        &mut self,
+        prop: props::Prop,
+        replacing: Option<usize>,
+        remember: bool,
+    ) -> bool {
+        if replacing.is_some_and(|i| i >= self.props.len()) {
+            return false;
+        }
+        if let Err(message) = props::validate(&self.snapshot(), &prop, replacing) {
+            self.status = message.into();
             return false;
         }
         if replacing.is_some_and(|i| self.props.get(i) == Some(&prop)) {
             return false;
         }
-        self.remember();
+        if remember {
+            self.remember();
+        }
         if let Some(i) = replacing {
             self.props[i] = prop;
             // Anything that rested on the old position loses its support.
@@ -571,7 +586,10 @@ struct RoomTool {
     selected_prop: Option<usize>,
     placing_prop: Option<usize>,
     moving_prop: Option<usize>,
-    prop_rotation: u8,
+    prop_rotation: f32,
+    prop_scale: f32,
+    prop_control_drag: Option<f32>,
+    prop_control_recorded: bool,
     prop_preview: Option<props::Prop>,
     drag: Option<FloorDrag>,
     selected_floor: Option<FloorSelection>,
@@ -582,6 +600,8 @@ impl RoomTool {
         self.placing_prop = None;
         self.moving_prop = None;
         self.prop_preview = None;
+        self.prop_control_drag = None;
+        self.prop_control_recorded = false;
     }
     fn apply_floor_action(&mut self, editor: &mut Editor, action: FloorAction) -> bool {
         let Some(selection) = self.selected_floor else {
@@ -1117,9 +1137,11 @@ fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Pl
     let entity = commands
         .spawn((
             WorldAssetRoot(server.load(pack::get().scene_path(&placement.asset))),
-            Transform::from_translation(Vec3::from_array(placement.position)).with_rotation(
-                Quat::from_rotation_y(placement.rotation as f32 * std::f32::consts::FRAC_PI_2),
-            ),
+            Transform::from_translation(Vec3::from_array(placement.position))
+                .with_rotation(Quat::from_rotation_y(
+                    placement.rotation * std::f32::consts::FRAC_PI_2,
+                ))
+                .with_scale(Vec3::splat(placement.scale)),
             Placed(placement.floor),
         ))
         .id();
@@ -1297,6 +1319,24 @@ fn edit(
         }
         return;
     }
+    if !mouse.pressed(MouseButton::Left) || !window.focused {
+        room_tool.prop_control_drag = None;
+        room_tool.prop_control_recorded = false;
+    }
+    if let Some(y) = room_tool.prop_control_drag {
+        if let Some(cursor) = window.cursor_position() {
+            let x = cursor
+                .x
+                .clamp(window.width() - INSPECTOR_WIDTH + 48., window.width() - 48.);
+            dirty.0 |= prop_picker::selected_click(
+                &mut editor,
+                &mut room_tool,
+                Vec2::new(x, y),
+                window.width(),
+            );
+        }
+        return;
+    }
     let ctrl = keys.pressed(KeyCode::ControlLeft)
         || keys.pressed(KeyCode::ControlRight)
         || keys.pressed(KeyCode::SuperLeft)
@@ -1343,10 +1383,12 @@ fn edit(
     if !ctrl && keys.just_pressed(KeyCode::KeyR) {
         let left = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
         if room_tool.placing_prop.is_some() {
-            room_tool.prop_rotation = (room_tool.prop_rotation + if left { 3 } else { 1 }) % 4;
+            room_tool.prop_rotation =
+                (room_tool.prop_rotation + if left { -5. / 90. } else { 5. / 90. }).rem_euclid(4.);
         } else if let Some(i) = room_tool.selected_prop {
             if let Some(mut prop) = editor.props.get(i).cloned() {
-                prop.rotation = (prop.rotation + if left { 3 } else { 1 }) % 4;
+                prop.rotation =
+                    (prop.rotation + if left { -5. / 90. } else { 5. / 90. }).rem_euclid(4.);
                 rebuild |= editor.place_prop(prop, Some(i));
             }
         } else {
@@ -1429,6 +1471,13 @@ fn edit(
             && cursor.y < prop_picker::SELECTED_HEIGHT
         {
             if mouse.just_pressed(MouseButton::Left) {
+                let x = cursor.x - (window.width() - INSPECTOR_WIDTH);
+                if (48. ..=INSPECTOR_WIDTH - 48.).contains(&x)
+                    && ((140. ..184.).contains(&cursor.y) || (188. ..240.).contains(&cursor.y))
+                {
+                    room_tool.prop_control_drag = Some(cursor.y);
+                    room_tool.prop_control_recorded = false;
+                }
                 rebuild |= prop_picker::selected_click(
                     &mut editor,
                     &mut room_tool,
@@ -1492,7 +1541,7 @@ fn edit(
             )
         {
             if let Some(kind) = room_tool.placing_prop {
-                let prop = props::under_cursor(
+                let mut prop = props::under_cursor(
                     &editor,
                     kind,
                     room_tool.prop_rotation,
@@ -1500,6 +1549,11 @@ fn edit(
                     ray.direction.as_vec3(),
                     point,
                 );
+                prop.scale = if room_tool.prop_scale > 0. {
+                    room_tool.prop_scale
+                } else {
+                    1.
+                };
                 room_tool.prop_preview = Some(prop.clone());
                 if mouse.just_pressed(MouseButton::Left) {
                     let replacing = room_tool.moving_prop;

@@ -164,8 +164,9 @@ impl CollisionWorld {
 }
 
 fn placement_transform(p: &Placement) -> Mat4 {
-    Mat4::from_rotation_translation(
-        Quat::from_rotation_y(p.rotation as f32 * std::f32::consts::FRAC_PI_2),
+    Mat4::from_scale_rotation_translation(
+        Vec3::splat(p.scale),
+        Quat::from_rotation_y(p.rotation * std::f32::consts::FRAC_PI_2),
         Vec3::from_array(p.position),
     )
 }
@@ -588,9 +589,10 @@ mod tests {
         level.walls.insert(scaffold, walls::style("DoorScaffold"));
         level.walls.insert(window, walls::style("WindowOpen"));
         level.props.push(crate::props::Prop {
+            scale: 1.,
             kind: 0,
             position: [0., 0., 0.],
-            rotation: 0,
+            rotation: 0.,
         });
         let placements = crate::props::placements(&level);
         let doors: BTreeSet<_> = placements.iter().filter_map(door_edge).collect();

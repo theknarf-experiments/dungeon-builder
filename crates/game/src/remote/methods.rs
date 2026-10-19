@@ -115,6 +115,8 @@ fn prop_json(index: Option<usize>, prop: &Prop) -> Value {
         "label": def.label,
         "position": prop.position,
         "rotation": prop.rotation,
+        "rotation_degrees": prop.rotation * 90.,
+        "scale": prop.scale,
         "floor": prop.floor(),
         "mount": mount_json(def.mount),
         "facing": def.mount.map(|_| prop.facing().to_array()),
@@ -155,13 +157,15 @@ fn prop_from_params(
         let hint = cell_param(wall, "cell", height)?;
         let room = wall_room(&level, edge, hint)?;
         let along = f32_param(p, "along")?.unwrap_or(0.);
-        return props::mounted(kind, edge, room, along)
-            .ok_or_else(|| rejected("Prop model unavailable"));
+        let mut prop = props::mounted(kind, edge, room, along)
+            .ok_or_else(|| rejected("Prop model unavailable"))?;
+        prop.scale = f32_param(p, "scale")?.unwrap_or_else(|| base.map_or(1., |b| b.scale));
+        return Ok(prop);
     }
-    let rotation = match (rotation_param(p, "rotation")?, direction_param(p)?) {
+    let rotation = match (prop_rotation_param(p)?, direction_param(p)?) {
         (Some(absolute), _) => absolute,
-        (None, Some(turn)) => (base.map_or(0, |b| b.rotation) + turn) % 4,
-        (None, None) => base.map_or(0, |b| b.rotation),
+        (None, Some(turn)) => (base.map_or(0., |b| b.rotation) + turn as f32).rem_euclid(4.),
+        (None, None) => base.map_or(0., |b| b.rotation),
     };
     let mut position = match position_param(p, "position", height)? {
         Some(position) => position,
@@ -190,6 +194,7 @@ fn prop_from_params(
         ));
     }
     Ok(Prop {
+        scale: f32_param(p, "scale")?.unwrap_or_else(|| base.map_or(1., |b| b.scale)),
         kind,
         position,
         rotation,
@@ -500,6 +505,20 @@ fn rotation_param(p: &Value, key: &str) -> Result<Option<u8>, BrpError> {
     }
 }
 
+/// Prop angles retain legacy quarter-turn units; degrees are explicit.
+fn prop_rotation_param(p: &Value) -> Result<Option<f32>, BrpError> {
+    if let Some(degrees) = f32_param(p, "rotation_degrees")? {
+        return Ok(Some(degrees.rem_euclid(360.) / 90.));
+    }
+    if let Some(turns) = f32_param(p, "rotation")? {
+        if (0. ..4.).contains(&turns) {
+            return Ok(Some(turns));
+        }
+        return rotation_param(p, "rotation").map(|r| r.map(|r| r as f32));
+    }
+    Ok(None)
+}
+
 /// `direction: left|right` as a signed quarter turn.
 fn direction_param(p: &Value) -> Result<Option<u8>, BrpError> {
     match p.get("direction").and_then(Value::as_str).map(normalize) {
@@ -663,7 +682,7 @@ fn catalog(_: In<Option<Value>>) -> BrpResult {
         ),
         "sides": { "0": "-Z (north)", "1": "+X (east)", "2": "+Z (south)", "3": "-X (west)" },
         "props": props::types().iter().enumerate().map(|(i, def)| {
-            let prop = Prop { kind: i, position: [0., 0., 0.], rotation: 0 };
+            let prop = Prop { scale: 1., kind: i, position: [0., 0., 0.], rotation: 0. };
             json!({
                 "index": i,
                 "kind": def.id,
@@ -1082,11 +1101,11 @@ fn reposition(
     let current = editor.props[index].clone();
     let mut prop = prop_from_params(p, editor, current.kind, Some(&current))?;
     if let Some(turn) = default_turn
-        && rotation_param(p, "rotation")?.is_none()
+        && prop_rotation_param(p)?.is_none()
         && direction_param(p)?.is_none()
         && p.get("wall").is_none_or(Value::is_null)
     {
-        prop.rotation = (prop.rotation + turn) % 4;
+        prop.rotation = (prop.rotation + turn as f32).rem_euclid(4.);
     }
     if prop == current {
         return Err(rejected("Prop is already there"));
@@ -1176,7 +1195,8 @@ fn prop_pick(
     let kind = prop_kind_value(required(&p, "kind")?)?;
     tool.cancel_props();
     tool.placing_prop = Some(kind);
-    tool.prop_rotation = rotation_param(&p, "rotation")?.unwrap_or(0);
+    tool.prop_rotation = prop_rotation_param(&p)?.unwrap_or(0.);
+    tool.prop_scale = f32_param(&p, "scale")?.unwrap_or(1.);
     tool.selected_floor = None;
     tool.selected_wall = None;
     tool.drag = None;
@@ -1408,10 +1428,11 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
     };
     for (i, item) in list("props")?.into_iter().enumerate() {
         let prop = Prop {
+            scale: f32_param(&item, "scale")?.unwrap_or(1.),
             kind: prop_kind_value(required(&item, "kind")?)?,
             position: position_param(&item, "position", 0)?
                 .ok_or_else(|| invalid(format!("prop {i}: position is required")))?,
-            rotation: rotation_param(&item, "rotation")?.unwrap_or(0),
+            rotation: prop_rotation_param(&item)?.unwrap_or(0.),
         };
         props::validate(&level, &prop, None)
             .map_err(|e| invalid(format!("prop {i} ({}): {e}", props::types()[prop.kind].id)))?;
@@ -1745,6 +1766,34 @@ mod tests {
     }
 
     #[test]
+    fn prop_transform_parameters_and_saved_levels_round_trip() {
+        let mut e = crate::golden::busy_editor();
+        e.props.clear();
+        let prop = Prop {
+            kind: props::kind("chest"),
+            position: [0., 0., 0.],
+            rotation: 23.75 / 90.,
+            scale: 0.65,
+        };
+        let params = json!({ "position": prop.position, "rotation_degrees": 23.75, "scale": 0.65 });
+        assert_eq!(
+            prop_from_params(&params, &e, prop.kind, None).unwrap(),
+            prop
+        );
+        assert!(e.place_prop(prop.clone(), None));
+        let saved = level_json(&e);
+        assert_eq!(parse_level(&saved).unwrap(), e.snapshot());
+        let mut legacy = saved;
+        let object = legacy["props"][0].as_object_mut().unwrap();
+        object.remove("scale");
+        object.remove("rotation_degrees");
+        object.insert("rotation".into(), json!(2));
+        let imported = parse_level(&legacy).unwrap();
+        assert_eq!(imported.props[0].scale, 1.);
+        assert_eq!(imported.props[0].rotation, 2.);
+    }
+
+    #[test]
     fn kaykit_catalog_and_state_are_stable() {
         let value = json!({
             "catalog": catalog(In(None)).unwrap(),
@@ -1842,9 +1891,10 @@ mod tests {
         e.convert_wall(Edge::side(Cell([0, 0, 0]), 0), crate::walls::style("Door"));
         assert!(e.place_prop(
             Prop {
+                scale: 1.,
                 kind: 0,
                 position: [12.3, 0., 0.4],
-                rotation: 2
+                rotation: 2.
             },
             None
         ));

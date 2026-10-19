@@ -591,7 +591,8 @@ fn placement(asset: &str, position: Vec3, rotation: u8, role: Role) -> Placement
     Placement {
         asset: asset.into(),
         position: position.to_array(),
-        rotation,
+        rotation: rotation as f32,
+        scale: 1.,
         role,
         floor: position.y,
     }
@@ -800,7 +801,7 @@ mod tests {
         assert_eq!(
             p.iter()
                 .filter(|p| p.asset == "wall_corner")
-                .map(|p| p.rotation)
+                .map(|p| p.rotation as u8)
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from([0, 1, 2, 3])
         );
@@ -846,7 +847,7 @@ mod tests {
             assert_eq!(fixture.role, kaykit.role);
             if kaykit.asset == "wall_corner" {
                 assert_eq!(fixture.asset, "j_corner");
-                assert_eq!(fixture.rotation, (kaykit.rotation + shift) % 4);
+                assert_eq!(fixture.rotation, (kaykit.rotation + shift as f32) % 4.);
             } else {
                 assert_eq!(fixture.rotation, kaykit.rotation);
             }

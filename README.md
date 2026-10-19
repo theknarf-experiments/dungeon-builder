@@ -25,7 +25,7 @@ model and its name. Click a card (with the bundled KayKit pack: a chest, barrel,
 stacked crates, chair, table, bed, or pillar), then release **Tab**. Move the preview to the desired position and click
 to place. Placement follows the cursor freely, with no grid snapping or
 one-prop-per-cell limit. Continue clicking to place more of the same prop.
-**R / Shift+R** rotates it by 90 degrees. A green outline marks a valid placement;
+**R / Shift+R** rotates it by 5 degrees. A green outline marks a valid placement;
 a red outline marks a blocked one. The gallery stays visible only while **Tab**
 is held; level edits and camera movement are suspended while it is open. **Right-click / Escape** cancels placement.
 
@@ -37,7 +37,10 @@ shield) snap to the wall section under the cursor, facing into the room, at the
 height their pack entry sets. The gallery scrolls continuously: use the scroll wheel, arrow keys, or **PgUp /
 PgDn** to browse while **Tab** is held.
 
-Click an existing prop to select it. Use **Move**, then click its new position;
+Click an existing prop to select it. Its overlay shows the rotation angle and scale.
+Drag the **Rotation** and **Scale** sliders to adjust them freely, or use **− / +**
+for 5-degree and 0.1× steps. Wall-mounted props must still face their wall.
+Use **Move**, then click its new position;
 **Rotate** or **R / Shift+R** changes its orientation. **Remove prop**, **Backspace**,
 or **Delete** removes only the selected prop. **Ctrl/Cmd+Z** undoes each placement,
 move, rotation, or removal.
@@ -118,6 +121,7 @@ dungeon-cli stairs add 4 3 --rotation 1
 dungeon-cli stairs style 4 3 Wide         # restyle: Narrow, Stone, Wide, Long, Wood, Walled, WallLeft, WallRight
 dungeon-cli stairs add 6 1 --style Long   # a two-cell stair; (6, 1) is its high end
 dungeon-cli prop place chest 8.5 2.2 --rotation 2
+dungeon-cli raw editor.prop.move '{"index":0,"rotation_degrees":32.5,"scale":0.8}'
 dungeon-cli prop place plate 8.5 2.2 --on 0  # stand on prop 0 (the chest)
 dungeon-cli prop mount banner_red 5 1 east    # hang on the wall beside a cell
 dungeon-cli wall 0 2 south Open               # remove a wall section entirely
