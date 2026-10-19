@@ -142,12 +142,18 @@
             (model: "WallAstra_Straight_Flat_Window", turns: 3),
             (model: "WallWindow_Straight", pivot: (-2.07, 1.0, 0.0), rotation: (0.0, 0.0, -50.0), turns: 3, offset: (0.0, 2.05, 0.37), materials: {"M_Glass": (base_color: Some((1.0, 1.0, 1.0, 1.0)), alpha: Some(Opaque), metallic: Some(0.0), roughness: Some(1.0), base_color_texture: Some("T_PaddedWall_BaseColor.png"), normal_map_texture: Some("T_PaddedWall_Normal.png"), orm_texture: Some("T_PaddedWall_ORM.png"), uv_scale: Some((2.0, 2.0))), "MI_Trim_01": (hidden: Some(true)), "MI_Trim_02": (hidden: Some(true)), "MI_PaddedWall": (hidden: Some(true))}),
         ],
-        // A black box hanging down the middle of a one-cell corridor, 1.2
-        // wide and 0.75 deep, hiding where the sloped ceilings' tops end.
-        "black_ceiling": [
-            (model: "Platform_Simple", scale: (0.3, 1.0, 1.0), offset: (0.0, -0.75, 0.0), materials: {"MI_Trim_03": (base_color: Some((0.004, 0.004, 0.004, 1.0)), metallic: Some(0.0), roughness: Some(1.0), reflectance: Some(0.0))}),
-            (model: "Platform_Simple", scale: (0.1875, 1.0, 1.0), rotation: (0.0, 0.0, 90.0), offset: (-0.6, -0.375, 0.0), materials: {"MI_Trim_03": (base_color: Some((0.004, 0.004, 0.004, 1.0)), metallic: Some(0.0), roughness: Some(1.0), reflectance: Some(0.0))}),
-            (model: "Platform_Simple", scale: (0.1875, 1.0, 1.0), rotation: (0.0, 0.0, 90.0), offset: (0.6, -0.375, 0.0), materials: {"MI_Trim_03": (base_color: Some((0.004, 0.004, 0.004, 1.0)), metallic: Some(0.0), roughness: Some(1.0), reflectance: Some(0.0))}),
+        // A flat black ceiling where the sloped ceilings reach 3.97 above the
+        // floor, so a narrow black strip shows between the slopes and
+        // follows any corridor shape.
+        "black_ceiling": [(model: "Platform_Simple", offset: (0.0, -1.03, 0.0), materials: {"MI_Trim_03": (base_color: Some((0.004, 0.004, 0.004, 1.0)), metallic: Some(0.0), roughness: Some(1.0), reflectance: Some(0.0))})],
+        // The sloped ceiling's corners. Where a corridor bends, the wall on
+        // the inside of the room rounds off across the corner cell (a quarter
+        // circle about the cell's far corner) and the slope follows it in
+        // nine straight segments. A protruding corner keeps two straight
+        // walls meeting at the corner.
+        "slope_inner_corner": [
+            (model: "WallAstra_Corner_Round_Inner", offset: (2.0, 0.0, 2.0)),
+            (model: "WallWindow_Straight", scale: (1.0, 1.0, 0.18), pivot: (-2.07, 1.0, 0.0), rotation: (0.0, 0.0, -50.0), offset: (0.37, 2.05, 2.0), around: Some((center: (2.0, 2.0), from: 0.0, to: -90.0, count: 9)), materials: {"M_Glass": (base_color: Some((1.0, 1.0, 1.0, 1.0)), alpha: Some(Opaque), metallic: Some(0.0), roughness: Some(1.0), base_color_texture: Some("T_PaddedWall_BaseColor.png"), normal_map_texture: Some("T_PaddedWall_Normal.png"), orm_texture: Some("T_PaddedWall_ORM.png"), uv_scale: Some((0.36, 2.0))), "MI_Trim_01": (hidden: Some(true)), "MI_Trim_02": (hidden: Some(true)), "MI_PaddedWall": (hidden: Some(true))}),
         ],
         "wall_cables": [
             (model: "WallBand_Straight", turns: 3),
@@ -238,12 +244,12 @@
             (id: "PaddedPanelDivided", label: "Padded divided panels", asset: "padded_panel_divided", inner_corner: "padded_panel_inner_corner", outer_corner: "padded_panel_outer_corner"),
             (id: "PaddedPanelFlat", label: "Padded flat panels", asset: "padded_panel_flat", inner_corner: "padded_panel_inner_corner", outer_corner: "padded_panel_outer_corner"),
             // Panelled walls under a padded ceiling sloping in from their tops.
-            (id: "SlopePanel", label: "Panels, sloped ceiling", asset: "slope_panel"),
-            (id: "SlopePanelDivided", label: "Divided panels, sloped ceiling", asset: "slope_panel_divided"),
-            (id: "SlopePanelFlat", label: "Flat panels, sloped ceiling", asset: "slope_panel_flat"),
-            (id: "SlopePanelWindow", label: "Window, sloped ceiling", asset: "slope_panel_window"),
-            (id: "SlopePanelFlatWindow", label: "Flat window, sloped ceiling", asset: "slope_panel_flat_window"),
-            (id: "SlopePanelBroken", label: "Broken panels, sloped ceiling", asset: "slope_panel_broken"),
+            (id: "SlopePanel", label: "Panels, sloped ceiling", asset: "slope_panel", inner_corner: "slope_inner_corner"),
+            (id: "SlopePanelDivided", label: "Divided panels, sloped ceiling", asset: "slope_panel_divided", inner_corner: "slope_inner_corner"),
+            (id: "SlopePanelFlat", label: "Flat panels, sloped ceiling", asset: "slope_panel_flat", inner_corner: "slope_inner_corner"),
+            (id: "SlopePanelWindow", label: "Window, sloped ceiling", asset: "slope_panel_window", inner_corner: "slope_inner_corner"),
+            (id: "SlopePanelFlatWindow", label: "Flat window, sloped ceiling", asset: "slope_panel_flat_window", inner_corner: "slope_inner_corner"),
+            (id: "SlopePanelBroken", label: "Broken panels, sloped ceiling", asset: "slope_panel_broken", inner_corner: "slope_inner_corner"),
         ],
     ),
     stairs: (

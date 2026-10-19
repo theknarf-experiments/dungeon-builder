@@ -254,7 +254,11 @@ The two packs are built quite differently, and the manifest covers both:
   (`rotation` is degrees about X, then Y, then Z, turning about `pivot` in the
   model's space, to lay a model on its side or tilt a wall into a sloping
   ceiling; `turns` are quarter turns about Y, each mapping +X to -Z); every
-  field but `model` is optional. Anywhere the manifest
+  field but `model` is optional. `around: Some((center: (x, z), from: 0.0,
+  to: -90.0, count: 9))` repeats the part around a vertical axis, copy `i`
+  turned by `from + (i + 0.5) * (to - from) / count` degrees, to follow a curve
+  with straight pieces (the sci-fi pack's sloped ceiling round a rounded
+  corner). Anywhere the manifest
   names a model (wall, stair, floor and prop models) it may name a kit entry,
   which places all its parts together. Use it to stack a wall and its top trim,
   put door leaves in a frame, re-centre or turn a model authored elsewhere, or

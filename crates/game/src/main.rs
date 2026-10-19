@@ -1231,7 +1231,7 @@ pub(crate) fn insert_model(entity: &mut EntityCommands, server: &AssetServer, as
         parts => {
             entity.insert_if_new(Visibility::default());
             let parent = entity.id();
-            for (i, part) in parts.iter().enumerate() {
+            for part in parts {
                 let mut child = entity.commands();
                 let mut child = child.spawn((
                     WorldAssetRoot(server.load(pack.scene_path(part.model))),
@@ -1240,7 +1240,7 @@ pub(crate) fn insert_model(entity: &mut EntityCommands, server: &AssetServer, as
                 ));
                 // Read through the installed pack for a 'static borrow.
                 if part.materials.is_some()
-                    && let Some(def) = pack.kit.get(asset).and_then(|parts| parts.get(i))
+                    && let Some(def) = pack.kit.get(asset).and_then(|parts| parts.get(part.source))
                 {
                     child.insert(materials::PartMaterials(&def.materials));
                 }

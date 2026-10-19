@@ -224,6 +224,39 @@ pub struct KitPart {
     /// the pack-wide `materials`, so one model can look different here.
     #[serde(default)]
     pub materials: BTreeMap<String, MaterialDef>,
+    /// Repeats the part around a vertical axis, applied after everything
+    /// else, to follow a curve with straight pieces.
+    #[serde(default)]
+    pub around: Option<Around>,
+}
+
+/// `count` copies of a kit part turned about the vertical axis through
+/// `center` (x, z): copy `i` is turned by `from + (i + 0.5) * (to - from) /
+/// count` degrees, positive mapping +X to -Z like `turns`. Author the part as
+/// the piece at 0 degrees.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Around {
+    pub center: [f32; 2],
+    pub from: f32,
+    pub to: f32,
+    pub count: u32,
+}
+
+impl Around {
+    /// The transforms turning the part into each copy.
+    pub fn turns(&self) -> impl Iterator<Item = bevy::math::Mat4> {
+        use bevy::math::{Mat4, Vec3};
+        let center = Vec3::new(self.center[0], 0., self.center[1]);
+        let step = (self.to - self.from) / self.count as f32;
+        let from = self.from;
+        (0..self.count).map(move |i| {
+            let angle = (from + (i as f32 + 0.5) * step).to_radians();
+            Mat4::from_translation(center)
+                * Mat4::from_rotation_y(angle)
+                * Mat4::from_translation(-center)
+        })
+    }
 }
 
 fn unit_scale() -> [f32; 3] {
@@ -915,6 +948,8 @@ pub struct AssetPart<'a> {
     pub transform: bevy::math::Mat4,
     /// The part's own material changes, if it has any.
     pub materials: Option<&'a BTreeMap<String, MaterialDef>>,
+    /// Index of the kit part this came from (copies made by `around` share it).
+    pub source: usize,
 }
 
 impl Deref for Pack {
@@ -1161,16 +1196,26 @@ impl Pack {
         match self.kit.get(asset) {
             Some(parts) => parts
                 .iter()
-                .map(|p| AssetPart {
-                    model: &p.model,
-                    transform: p.transform(),
-                    materials: (!p.materials.is_empty()).then_some(&p.materials),
+                .enumerate()
+                .flat_map(|(source, p)| {
+                    let base = p.transform();
+                    let copies: Vec<_> = match &p.around {
+                        Some(around) => around.turns().map(|turn| turn * base).collect(),
+                        None => vec![base],
+                    };
+                    copies.into_iter().map(move |transform| AssetPart {
+                        model: &p.model,
+                        transform,
+                        materials: (!p.materials.is_empty()).then_some(&p.materials),
+                        source,
+                    })
                 })
                 .collect(),
             None => vec![AssetPart {
                 model: asset,
                 transform: bevy::math::Mat4::IDENTITY,
                 materials: None,
+                source: 0,
             }],
         }
     }
@@ -1861,6 +1906,22 @@ fn validate_kit(kit: &BTreeMap<String, Vec<KitPart>>) -> Result<(), String> {
                 return Err(format!("{field}.scale must be greater than 0"));
             }
             validate_materials(&format!("{field}.materials"), &part.materials)?;
+            if let Some(around) = &part.around {
+                if !(1..=64).contains(&around.count) {
+                    return Err(format!(
+                        "{field}.around.count must be 1 to 64, got {}",
+                        around.count
+                    ));
+                }
+                if !around
+                    .center
+                    .iter()
+                    .chain([&around.from, &around.to])
+                    .all(|v| v.is_finite())
+                {
+                    return Err(format!("{field}.around numbers must be finite"));
+                }
+            }
         }
     }
     Ok(())
@@ -2135,6 +2196,7 @@ mod tests {
             pivot: [0.; 3],
             scale: [1.; 3],
             materials: BTreeMap::new(),
+            around: None,
         };
         // About Z, +Y goes to -X; a quarter turn then takes -X to +Z.
         let up = part.transform().transform_vector3(bevy::math::Vec3::Y);
@@ -2153,6 +2215,37 @@ mod tests {
             base.abs_diff_eq(bevy::math::Vec3::new(-2., 0., 1.), 1e-5),
             "{base}"
         );
+    }
+
+    #[test]
+    fn around_repeats_a_part_along_an_arc() {
+        let around = Around {
+            center: [2., 2.],
+            from: 0.,
+            to: -90.,
+            count: 3,
+        };
+        // A point 4 west of the centre swings round toward the north.
+        let start = bevy::math::Vec3::new(-2., 0., 2.);
+        let points: Vec<_> = around.turns().map(|t| t.transform_point3(start)).collect();
+        assert_eq!(points.len(), 3);
+        for (point, degrees) in points.iter().zip([15f32, 45., 75.]) {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let expected = bevy::math::Vec3::new(2. - 4. * cos, 0., 2. - 4. * sin);
+            assert!(point.abs_diff_eq(expected, 1e-4), "{point} vs {expected}");
+        }
+        let tiny = tiny_text();
+        let text = tiny.replacen(
+            "props: [",
+            "kit: {\"arc\": [(model: \"chest\", around: Some((center: (0.0, 0.0), from: 0.0, to: 90.0, count: 4)))]}, props: [",
+            1,
+        );
+        let pack = Pack::parse(&text, PathBuf::new()).unwrap();
+        let parts = pack.parts("arc");
+        assert_eq!(parts.len(), 4);
+        assert!(parts.iter().all(|p| p.source == 0 && p.model == "chest"));
+        let error = Pack::parse(&text.replace("count: 4", "count: 0"), PathBuf::new()).unwrap_err();
+        assert!(error.contains("kit.\"arc\"[0].around.count"), "{error}");
     }
 
     #[test]
