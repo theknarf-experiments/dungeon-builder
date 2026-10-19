@@ -567,7 +567,7 @@ struct RoomTool {
     hovered_wall: Option<Edge>,
     wall_page: usize,
     props_open: bool,
-    gallery_page: usize,
+    gallery_scroll: f32,
     selected_prop: Option<usize>,
     placing_prop: Option<usize>,
     moving_prop: Option<usize>,
@@ -1262,23 +1262,30 @@ fn edit(
         room_tool.drag = None;
         room_tool.hovered_wall = None;
         let size = Vec2::new(window.width(), window.height());
-        let scroll: f32 = wheel.read().map(|event| event.y).sum();
-        let mut page = prop_picker::current_page(&room_tool, size) as i32;
-        if keys.just_pressed(KeyCode::PageDown)
-            || keys.just_pressed(KeyCode::ArrowRight)
-            || keys.just_pressed(KeyCode::ArrowDown)
-            || scroll < 0.
-        {
-            page += 1;
+        let scroll: f32 = wheel
+            .read()
+            .map(|event| {
+                event.y
+                    * match event.unit {
+                        bevy::input::mouse::MouseScrollUnit::Line => 48.,
+                        bevy::input::mouse::MouseScrollUnit::Pixel => 1.,
+                    }
+            })
+            .sum();
+        let mut offset = room_tool.gallery_scroll - scroll;
+        if keys.just_pressed(KeyCode::PageDown) {
+            offset += size.y - 100.;
         }
-        if keys.just_pressed(KeyCode::PageUp)
-            || keys.just_pressed(KeyCode::ArrowLeft)
-            || keys.just_pressed(KeyCode::ArrowUp)
-            || scroll > 0.
-        {
-            page -= 1;
+        if keys.just_pressed(KeyCode::PageUp) {
+            offset -= size.y - 100.;
         }
-        room_tool.gallery_page = page.clamp(0, prop_picker::page_count(size) as i32 - 1) as usize;
+        if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::ArrowRight) {
+            offset += 48.;
+        }
+        if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::ArrowLeft) {
+            offset -= 48.;
+        }
+        room_tool.gallery_scroll = offset.clamp(0., prop_picker::max_scroll(size));
         if mouse.just_pressed(MouseButton::Left)
             && let Some(cursor) = window.cursor_position()
         {

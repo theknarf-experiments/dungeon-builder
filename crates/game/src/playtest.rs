@@ -490,9 +490,9 @@ mod tests {
                 .filter(|k| crate::pack::get().prop_bounds(*k).is_some())
                 .count()
         );
-        // Only the first gallery page renders thumbnails.
+        // Only visible gallery cards render thumbnails.
         let size = Vec2::new(1280., 720.);
-        let first_page = crate::prop_picker::page_size(size);
+        let first_page = crate::prop_picker::visible_capacity(size);
         assert_eq!(
             thumbnail_cameras
                 .iter(app.world())

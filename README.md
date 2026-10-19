@@ -34,8 +34,8 @@ the top of whatever prop is under the cursor (a plate on a table, a chest on a
 box). Moving or removing the supporting prop removes what rested on it, which
 undo restores. Wall-mounted props (banners, torches, shelves, the sword and
 shield) snap to the wall section under the cursor, facing into the room, at the
-height their pack entry sets. The gallery shows one page at a time: **PgUp /
-PgDn**, the arrow keys or the scroll wheel turn pages while **Tab** is held.
+height their pack entry sets. The gallery scrolls continuously: use the scroll wheel, arrow keys, or **PgUp /
+PgDn** to browse while **Tab** is held.
 
 Click an existing prop to select it. Use **Move**, then click its new position;
 **Rotate** or **R / Shift+R** changes its orientation. **Remove prop**, **Backspace**,

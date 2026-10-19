@@ -12,7 +12,7 @@ pub(crate) struct Card(pub usize);
 #[derive(Component)]
 pub(crate) struct ThumbnailCamera(usize);
 #[derive(Component)]
-pub(crate) struct PageLabel;
+pub(crate) struct ScrollLabel;
 #[derive(Component)]
 pub(crate) struct ThumbnailImage(usize);
 #[derive(Component)]
@@ -27,26 +27,36 @@ const PADDING: f32 = 24.;
 const GAP: f32 = 16.;
 const TOP: f32 = 76.;
 
-/// Columns and rows of cards on one gallery page for a window size.
+/// Columns and rows of cards on the gallery viewport for a window size.
 fn grid(size: Vec2) -> (usize, usize) {
-    let cols = (((size.x - 2. * PADDING + GAP) / 200.) as usize).clamp(1, 5);
-    let rows = (((size.y - TOP - PADDING + GAP) / 230.) as usize).clamp(1, 3);
+    let cols = (((size.x - 2. * PADDING + GAP) / (200. * 5. / 6.)) as usize).clamp(1, 6);
+    let rows = (((size.y - TOP - PADDING + GAP) / (230. * 3. / 4.)) as usize).clamp(1, 4);
     (cols, rows)
 }
-/// Cards per gallery page.
-pub fn page_size(size: Vec2) -> usize {
+/// Fully visible cards at the top of the gallery.
+#[cfg(test)]
+pub fn visible_capacity(size: Vec2) -> usize {
     let (cols, rows) = grid(size);
     cols * rows
 }
-pub fn page_count(size: Vec2) -> usize {
-    props::types().len().div_ceil(page_size(size)).max(1)
+pub fn max_scroll(size: Vec2) -> f32 {
+    props::types().len().checked_sub(1).map_or(0., |last| {
+        (card_rect(last, size).max.y - (size.y - PADDING)).max(0.)
+    })
 }
-/// The page shown, clamped to the pages that exist at this window size.
-pub fn current_page(tool: &RoomTool, size: Vec2) -> usize {
-    tool.gallery_page.min(page_count(size) - 1)
+fn scroll_offset(tool: &RoomTool, size: Vec2) -> f32 {
+    tool.gallery_scroll.clamp(0., max_scroll(size))
+}
+fn scrolled_rect(kind: usize, size: Vec2, scroll: f32) -> Rect {
+    let rect = card_rect(kind, size);
+    Rect::from_corners(rect.min - Vec2::Y * scroll, rect.max - Vec2::Y * scroll)
+}
+fn in_view(kind: usize, size: Vec2, scroll: f32) -> bool {
+    let rect = scrolled_rect(kind, size, scroll);
+    rect.max.y > TOP && rect.min.y < size.y - PADDING
 }
 /// Same rectangles drive drawing and hit testing, including resizing and narrow
-/// windows. `slot` is a card's position within its page.
+/// windows. `slot` is a card's position in the full gallery.
 pub fn card_rect(slot: usize, size: Vec2) -> Rect {
     let (cols, rows) = grid(size);
     let width = ((size.x - 2. * PADDING - GAP * (cols - 1) as f32) / cols as f32).max(1.);
@@ -58,15 +68,14 @@ pub fn card_rect(slot: usize, size: Vec2) -> Rect {
     Rect::from_corners(min, min + Vec2::new(width, height))
 }
 /// The card slot under `cursor`, if any.
-fn slot_at(cursor: Vec2, size: Vec2) -> Option<usize> {
-    (0..page_size(size)).find(|slot| card_rect(*slot, size).contains(cursor))
+fn slot_at(cursor: Vec2, size: Vec2, scroll: f32) -> Option<usize> {
+    if cursor.y < TOP || cursor.y >= size.y - PADDING {
+        return None;
+    }
+    (0..props::types().len()).find(|kind| scrolled_rect(*kind, size, scroll).contains(cursor))
 }
 pub fn choose(tool: &mut RoomTool, cursor: Vec2, size: Vec2) {
-    let page = current_page(tool, size);
-    if let Some(kind) = slot_at(cursor, size)
-        .map(|slot| page * page_size(size) + slot)
-        .filter(|kind| *kind < props::types().len())
-    {
+    if let Some(kind) = slot_at(cursor, size, scroll_offset(tool, size)) {
         tool.cancel_props();
         tool.placing_prop = Some(kind);
         tool.prop_rotation = 0;
@@ -125,7 +134,7 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
     ));
     commands.spawn((
         ChildOf(panel),
-        PageLabel,
+        ScrollLabel,
         label("", 16.),
         Node {
             position_type: PositionType::Absolute,
@@ -134,6 +143,19 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
             ..default()
         },
     ));
+    let viewport = commands
+        .spawn((
+            ChildOf(panel),
+            Node {
+                position_type: PositionType::Absolute,
+                top: px(TOP),
+                bottom: px(PADDING),
+                width: percent(100.),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
     for (kind, def) in props::types().iter().enumerate() {
         let anchor = Vec3::new(10000. + kind as f32 * 40., 10000., 0.);
         let prop = props::Prop {
@@ -207,7 +229,7 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
         };
         let card = commands
             .spawn((
-                ChildOf(panel),
+                ChildOf(viewport),
                 Card(kind),
                 Node {
                     position_type: PositionType::Absolute,
@@ -291,8 +313,8 @@ pub fn update(
         (&Card, &mut Node, &mut BorderColor),
         (Without<Panel>, Without<SelectedPanel>),
     >,
-    mut name: Single<&mut Text, (With<SelectedName>, Without<PageLabel>)>,
-    mut page_label: Single<&mut Text, (With<PageLabel>, Without<SelectedName>)>,
+    mut name: Single<&mut Text, (With<SelectedName>, Without<ScrollLabel>)>,
+    mut scroll_label: Single<&mut Text, (With<ScrollLabel>, Without<SelectedName>)>,
     mut cameras: Query<(&ThumbnailCamera, &mut Camera)>,
     mut thumbnails: Query<
         (&ThumbnailImage, &mut Node),
@@ -302,15 +324,14 @@ pub fn update(
     let (window_entity, window, cursor_icon) = *window;
     let visible = tool.props_open && !play.active;
     let size = Vec2::new(window.width(), window.height());
-    let page = current_page(&tool, size);
-    let per_page = page_size(size);
-    let on_page = |kind: usize| kind / per_page == page;
+    let scroll = scroll_offset(&tool, size);
+    let on_screen = |kind: usize| in_view(kind, size, scroll);
     let hovering = visible
         && window.focused
         && window
             .cursor_position()
-            .and_then(|position| slot_at(position, size))
-            .is_some_and(|slot| page * per_page + slot < props::types().len());
+            .and_then(|position| slot_at(position, size, scroll))
+            .is_some();
     let pointer = CursorIcon::System(SystemCursorIcon::Pointer);
     if hovering {
         if cursor_icon != Some(&pointer) {
@@ -342,17 +363,16 @@ pub fn update(
             p.rotation as u32 * 90
         );
     }
-    let pages = page_count(size);
-    page_label.0 = if pages > 1 {
-        format!("Page {} / {pages}   PgUp / PgDn or scroll", page + 1)
+    scroll_label.0 = if max_scroll(size) > 0. {
+        "Scroll to browse props".into()
     } else {
         String::new()
     };
     for (camera_kind, mut camera) in &mut cameras {
-        camera.is_active = visible && on_page(camera_kind.0);
+        camera.is_active = visible && on_screen(camera_kind.0);
     }
     for (thumbnail, mut node) in &mut thumbnails {
-        let rect = card_rect(thumbnail.0 % per_page, size);
+        let rect = card_rect(thumbnail.0, size);
         let side = (rect.width() - 16.).min(rect.height() - 48.).max(1.);
         node.width = px(side);
         node.height = px(side);
@@ -360,14 +380,14 @@ pub fn update(
         node.top = px((rect.height() - 40. - side) / 2.);
     }
     for (card, mut node, mut border) in &mut cards {
-        node.display = if on_page(card.0) {
+        node.display = if on_screen(card.0) {
             Display::Flex
         } else {
             Display::None
         };
-        let rect = card_rect(card.0 % per_page, size);
+        let rect = scrolled_rect(card.0, size, scroll);
         node.left = px(rect.min.x);
-        node.top = px(rect.min.y);
+        node.top = px(rect.min.y - TOP);
         node.width = px(rect.width());
         node.height = px(rect.height());
         let highlighted = tool.placing_prop == Some(card.0)
@@ -405,30 +425,17 @@ mod tests {
             Vec2::new(800., 600.),
             Vec2::new(360., 800.),
         ] {
-            let per_page = page_size(size);
-            assert_eq!(page_count(size), props::types().len().div_ceil(per_page));
             for kind in 0..props::types().len() {
-                let rect = card_rect(kind % per_page, size);
-                assert!(
-                    rect.min.x >= 0.
-                        && rect.min.y >= 0.
-                        && rect.max.x <= size.x
-                        && rect.max.y <= size.y
-                );
-                for other in 0..(kind % per_page) {
-                    let r = card_rect(other, size);
-                    assert!(
-                        rect.max.x <= r.min.x
-                            || r.max.x <= rect.min.x
-                            || rect.max.y <= r.min.y
-                            || r.max.y <= rect.min.y
-                    );
-                }
+                let rect = card_rect(kind, size);
+                let scroll = (rect.min.y - TOP).clamp(0., max_scroll(size));
                 let mut tool = RoomTool {
-                    gallery_page: kind / per_page,
+                    gallery_scroll: scroll,
                     ..default()
                 };
-                choose(&mut tool, rect.center(), size);
+                let point = scrolled_rect(kind, size, scroll).center();
+                choose(&mut tool, point, size);
+                assert_eq!(tool.placing_prop, Some(kind));
+                choose(&mut tool, Vec2::new(point.x, TOP - 1.), size);
                 assert_eq!(tool.placing_prop, Some(kind));
             }
         }
@@ -474,7 +481,7 @@ mod tests {
             cameras.iter(app.world()).count(),
             (0..props::types().len()).filter(|k| available(*k)).count()
         );
-        let per_page = page_size(Vec2::new(1280., 720.));
+        let per_page = visible_capacity(Vec2::new(1280., 720.));
         let mut targets = BTreeSet::new();
         for (thumbnail, camera, target, layer) in cameras.iter(app.world()) {
             assert_eq!(camera.is_active, thumbnail.0 < per_page);
@@ -491,7 +498,7 @@ mod tests {
         for (entity, card, _, node) in cards.iter(app.world()) {
             assert_eq!(
                 node.left,
-                px(card_rect(card.0 % per_page, Vec2::new(1280., 720.)).min.x)
+                px(card_rect(card.0, Vec2::new(1280., 720.)).min.x)
             );
             assert_eq!(
                 node.display,
@@ -513,6 +520,20 @@ mod tests {
                     .any(|(p, i)| p.parent() == entity && targets.contains(&i.image.id())),
                 available(card.0)
             );
+        }
+        let size = Vec2::new(1280., 720.);
+        let scroll = max_scroll(size);
+        app.world_mut().resource_mut::<RoomTool>().gallery_scroll = scroll;
+        app.update();
+        for (thumbnail, camera, _, _) in cameras.iter(app.world()) {
+            assert_eq!(camera.is_active, in_view(thumbnail.0, size, scroll));
+        }
+        for (_, card, _, node) in cards.iter(app.world()) {
+            assert_eq!(
+                node.top,
+                px(scrolled_rect(card.0, size, scroll).min.y - TOP)
+            );
+            assert_eq!(node.display == Display::Flex, in_view(card.0, size, scroll));
         }
         let root = app.world_mut().spawn(ThumbnailModel).id();
         let child = app.world_mut().spawn(ChildOf(root)).id();
