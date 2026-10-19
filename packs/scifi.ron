@@ -370,13 +370,15 @@
     ],
     // Darker looks a level can choose (`dungeon-cli lighting Interior`), for
     // enclosed rooms under ceilings lit by their lamps, like the kit's preview
-    // renders.
+    // renders. Temporal anti-aliasing calms the sparkle of the kit's detailed
+    // normal maps, as the previews' renderer does.
     lighting_presets: {
         "Interior": (
             background: (0.01, 0.012, 0.016),
             ambient: (color: (0.7, 0.8, 1.0), brightness: 35.0),
             sun: (illuminance: 0.0, shadows: false),
             tonemapping: KhronosPbrNeutral,
+            anti_aliasing: Taa,
             exposure_ev100: 9.5,
             bloom: Some((intensity: 0.3, threshold: 1.2, threshold_softness: 0.4)),
             environment: Some((sky: (0.6, 0.7, 0.8), horizon: (0.3, 0.33, 0.38), ground: (0.08, 0.08, 0.1), intensity: 160.0)),
@@ -386,6 +388,7 @@
             ambient: (color: (1.0, 0.97, 0.92), brightness: 35.0),
             sun: (illuminance: 0.0, shadows: false),
             tonemapping: KhronosPbrNeutral,
+            anti_aliasing: Taa,
             exposure_ev100: 9.1,
             bloom: Some((intensity: 0.15, threshold: 1.5, threshold_softness: 0.4)),
             environment: Some((sky: (0.8, 0.8, 0.82), horizon: (0.5, 0.5, 0.52), ground: (0.2, 0.2, 0.2), intensity: 60.0)),
@@ -395,6 +398,7 @@
             ambient: (color: (0.55, 1.0, 0.5), brightness: 30.0),
             sun: (illuminance: 0.0, shadows: false),
             tonemapping: KhronosPbrNeutral,
+            anti_aliasing: Taa,
             exposure_ev100: 9.5,
             bloom: Some((intensity: 0.35, threshold: 1.2, threshold_softness: 0.4)),
             environment: Some((sky: (0.45, 0.7, 0.45), horizon: (0.2, 0.35, 0.2), ground: (0.05, 0.08, 0.05), intensity: 160.0)),

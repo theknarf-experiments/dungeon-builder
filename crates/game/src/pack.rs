@@ -747,6 +747,22 @@ pub struct Lighting {
     /// Optional surroundings that every surface reflects and is lit by.
     /// Metallic materials look black without it.
     pub environment: Option<EnvironmentDef>,
+    /// How the camera smooths jagged edges.
+    pub anti_aliasing: AntiAliasing,
+}
+
+/// Anti-aliasing for the editor camera.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub enum AntiAliasing {
+    /// 4x multisampling: smooth polygon edges.
+    #[default]
+    Msaa,
+    /// Multisampling plus SMAA after tonemapping, which also smooths edges
+    /// against very bright highlights.
+    Smaa,
+    /// Temporal anti-aliasing: blends jittered frames, which also calms
+    /// sparkling highlights on detailed materials. Moving things can trail.
+    Taa,
 }
 
 /// The editor's plain look, used for whatever a pack leaves out: a dark blue
@@ -764,6 +780,7 @@ impl Default for Lighting {
             exposure_ev100: 9.7,
             bloom: None,
             environment: None,
+            anti_aliasing: AntiAliasing::Msaa,
         }
     }
 }

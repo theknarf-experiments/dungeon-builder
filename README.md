@@ -360,6 +360,12 @@ The two packs are built quite differently, and the manifest covers both:
     `threshold_softness`. Only pixels brighter than `threshold` (scene units
     after exposure; sunlit floor is about 1) glow, which keeps it to flames lit
     by their prop light. Bloom switches the camera to HDR rendering.
+  - `anti_aliasing`: `Msaa` (the default; 4x multisampling smooths polygon
+    edges), `Smaa` (multisampling plus SMAA after tonemapping, for edges
+    against very bright highlights) or `Taa` (temporal anti-aliasing, which
+    also calms sparkling highlights on detailed normal maps; moving things can
+    trail slightly). Every 8-bit texture also gets mipmaps and anisotropic
+    filtering when it loads, so distant and grazing surfaces stay clean.
   - `environment`: optional surroundings that every surface reflects and is lit
     by, fading from `sky` through `horizon` to `ground` (linear RGB) at
     `intensity` (cd/m²). Packs of metallic materials look black without it.

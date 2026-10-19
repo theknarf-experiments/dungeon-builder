@@ -11,6 +11,7 @@ mod golden;
 mod help_menu;
 mod lighting;
 mod materials;
+mod mipmaps;
 mod pack;
 mod pack_assets;
 mod physics;
@@ -103,6 +104,7 @@ fn main() {
         bevy::feathers::FeathersPlugins,
         lighting::LightingPlugin,
         materials::MaterialsPlugin,
+        mipmaps::MipmapsPlugin,
         help_menu::HelpPlugin,
         playtest::PlaytestPlugin,
         remote::RemoteControlPlugin(options),

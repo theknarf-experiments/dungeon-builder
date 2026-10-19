@@ -718,7 +718,7 @@
   "spawn": null,
   "stairs": [],
   "status": "Placed Pipe holder",
-  "undo_depth": 100,
+  "undo_depth": 43,
   "walls": [
     {
       "axis": 0,

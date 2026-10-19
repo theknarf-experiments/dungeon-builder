@@ -2,8 +2,9 @@
 //! section (or the level's chosen `lighting_presets` entry): clear colour,
 //! ambient light, a shadow-casting sun, an optional fill light, an environment
 //! map, tonemapping, exposure and bloom.
-use crate::pack::{self, EnvironmentDef, GlowDef, Lighting, SunDef, Tonemap};
+use crate::pack::{self, AntiAliasing, EnvironmentDef, GlowDef, Lighting, SunDef, Tonemap};
 use bevy::{
+    anti_alias::{smaa::Smaa, taa::TemporalAntiAliasing},
     camera::Exposure,
     core_pipeline::tonemapping::Tonemapping,
     ecs::system::EntityCommands,
@@ -95,7 +96,7 @@ fn apply_preset(
     }
     for camera in &cameras {
         let mut camera = commands.entity(camera);
-        camera.remove::<Bloom>();
+        camera.remove::<(Bloom, Smaa, TemporalAntiAliasing)>();
         configure_camera(&mut camera, lighting);
         match &lighting.environment {
             Some(def) => camera.insert(environment_light(&mut images, def)),
@@ -251,6 +252,18 @@ pub(crate) fn configure_camera(camera: &mut EntityCommands, lighting: &Lighting)
     if let Some(glow) = &lighting.bloom {
         camera.insert(bloom(glow));
     }
+    match lighting.anti_aliasing {
+        AntiAliasing::Msaa => {
+            camera.insert(Msaa::Sample4);
+        }
+        AntiAliasing::Smaa => {
+            camera.insert((Msaa::Sample4, Smaa::default()));
+        }
+        // Temporal anti-aliasing requires multisampling off.
+        AntiAliasing::Taa => {
+            camera.insert((Msaa::Off, TemporalAntiAliasing::default()));
+        }
+    }
 }
 
 /// How much brighter thumbnail lights must be to look the same under the
@@ -361,6 +374,31 @@ mod tests {
         assert_eq!(bloom.prefilter.threshold, 2.);
         assert_eq!(bloom.composite_mode, BloomCompositeMode::Additive);
         assert!(world.get::<Hdr>(b).is_some());
+        assert_eq!(*world.get::<Msaa>(a).unwrap(), Msaa::Sample4);
+        assert!(world.get::<TemporalAntiAliasing>(a).is_none());
+    }
+
+    #[test]
+    fn anti_aliasing_picks_its_camera_components() {
+        let mut world = World::new();
+        let mut commands = world.commands();
+        let [smaa, taa] = [AntiAliasing::Smaa, AntiAliasing::Taa].map(|anti_aliasing| {
+            let id = commands.spawn_empty().id();
+            configure_camera(
+                &mut commands.entity(id),
+                &Lighting {
+                    anti_aliasing,
+                    ..Lighting::default()
+                },
+            );
+            id
+        });
+        world.flush();
+        assert_eq!(*world.get::<Msaa>(smaa).unwrap(), Msaa::Sample4);
+        assert!(world.get::<Smaa>(smaa).is_some());
+        // Temporal anti-aliasing needs multisampling off.
+        assert_eq!(*world.get::<Msaa>(taa).unwrap(), Msaa::Off);
+        assert!(world.get::<TemporalAntiAliasing>(taa).is_some());
     }
 
     #[test]
