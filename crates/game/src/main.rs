@@ -92,10 +92,14 @@ fn main() {
         }));
     }
     app.add_plugins((
+        bevy::feathers::FeathersPlugins,
         lighting::LightingPlugin,
         help_menu::HelpPlugin,
         playtest::PlaytestPlugin,
         remote::RemoteControlPlugin(options),
+    ))
+    .insert_resource(bevy::feathers::theme::UiTheme(
+        bevy::feathers::dark_theme::create_dark_theme(),
     ))
     .insert_resource(Editor {
         height: 0,

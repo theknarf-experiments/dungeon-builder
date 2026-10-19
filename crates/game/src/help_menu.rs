@@ -1,11 +1,13 @@
 //! F1 reference menu shared by the editor and playtest.
-use crate::{Overlays, RoomTool, label, playtest::Playtest};
+use crate::{Overlays, RoomTool, playtest::Playtest};
 use bevy::{
+    feathers::{controls::FeathersButton, theme::ThemedText},
     input::{
         InputSystems,
         mouse::{MouseScrollUnit, MouseWheel},
     },
     prelude::*,
+    ui_widgets::Activate,
     window::{CursorGrabMode, CursorOptions},
 };
 
@@ -28,15 +30,15 @@ pub(crate) struct HelpMenu {
 pub(crate) fn allows_input(help: Option<Res<HelpMenu>>) -> bool {
     help.is_none_or(|help| !help.block_input)
 }
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct Backdrop;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct Dialog;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct Body;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct Section;
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 struct Notice;
 
 fn dialog_rect(size: Vec2) -> Rect {
@@ -76,11 +78,7 @@ fn control(
             let size = Vec2::new(window.width(), window.height());
             let rect = dialog_rect(size);
             if was_open {
-                let close = Rect::from_corners(
-                    Vec2::new(rect.max.x - 150., rect.min.y + 12.),
-                    Vec2::new(rect.max.x - 12., rect.min.y + 64.),
-                );
-                if !rect.contains(point) || close.contains(point) {
+                if !rect.contains(point) {
                     help.open = false;
                 }
             } else if point.x < 160. && point.y >= size.y - 52. {
@@ -103,11 +101,19 @@ fn control(
     }
 }
 
+fn help_label(text: &str, size: f32) -> impl Scene {
+    bsn! {
+        Text(text)
+        TextFont { font_size: bevy::text::FontSize::Px(size) }
+        TextColor(Color::srgb(0.83, 0.87, 0.93))
+    }
+}
+
 fn setup(mut commands: Commands) {
     let backdrop = commands
-        .spawn((
-            Backdrop,
-            GlobalZIndex(200),
+        .spawn_scene(bsn! {
+            Backdrop
+            GlobalZIndex(200)
             Node {
                 position_type: PositionType::Absolute,
                 width: percent(100.),
@@ -115,15 +121,14 @@ fn setup(mut commands: Commands) {
                 display: Display::None,
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::Center,
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.015, 0.02, 0.035, 0.88)),
-        ))
+            }
+            BackgroundColor(Color::srgba(0.015, 0.02, 0.035, 0.88))
+        })
         .id();
     let dialog = commands
-        .spawn((
-            ChildOf(backdrop),
-            Dialog,
+        .spawn_scene(bsn! {
+            ChildOf(backdrop)
+            Dialog
             Node {
                 width: px(960.),
                 height: px(660.),
@@ -131,31 +136,36 @@ fn setup(mut commands: Commands) {
                 border: UiRect::all(px(1.)),
                 border_radius: BorderRadius::all(px(12.)),
                 overflow: Overflow::clip(),
-                ..default()
-            },
-            BorderColor::all(Color::srgb(0.23, 0.31, 0.43)),
-            BackgroundColor(Color::srgb(0.045, 0.06, 0.085)),
-        ))
+            }
+            BorderColor::all(Color::srgb(0.23, 0.31, 0.43))
+            BackgroundColor(Color::srgb(0.045, 0.06, 0.085))
+        })
         .id();
     let header = commands
-        .spawn((
-            ChildOf(dialog),
+        .spawn_scene(bsn! {
+            ChildOf(dialog)
             Node {
                 padding: UiRect::axes(px(24.), px(20.)),
                 flex_shrink: 0.,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
-                ..default()
-            },
-        ))
+            }
+            Children [ @help_label("HELP", 23.) ]
+        })
         .id();
-    commands.spawn((ChildOf(header), label("HELP", 23.)));
-    commands.spawn((ChildOf(header), label("Close [F1 / Esc]", 13.)));
+    // Feathers resolves its embedded font asynchronously.
+    commands.queue_spawn_scene(bsn! {
+        ChildOf(header)
+        @FeathersButton {
+            @caption: bsn! { Text("Close [F1 / Esc]") ThemedText }
+        }
+        on(close_help)
+    });
     let body = commands
-        .spawn((
-            ChildOf(dialog),
-            Body,
-            ScrollPosition::default(),
+        .spawn_scene(bsn! {
+            ChildOf(dialog)
+            Body
+            ScrollPosition::default()
             Node {
                 flex_grow: 1.,
                 min_height: px(0.),
@@ -165,9 +175,8 @@ fn setup(mut commands: Commands) {
                 column_gap: px(20.),
                 row_gap: px(16.),
                 overflow: Overflow::scroll_y(),
-                ..default()
-            },
-        ))
+            }
+        })
         .id();
     for (title, rows) in [
         (
@@ -220,9 +229,9 @@ fn setup(mut commands: Commands) {
         ),
     ] {
         let section = commands
-            .spawn((
-                ChildOf(body),
-                Section,
+            .spawn_scene(bsn! {
+                ChildOf(body)
+                Section
                 Node {
                     width: percent(48.),
                     flex_shrink: 0.,
@@ -230,64 +239,44 @@ fn setup(mut commands: Commands) {
                     flex_direction: FlexDirection::Column,
                     row_gap: px(8.),
                     border_radius: BorderRadius::all(px(8.)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgb(0.065, 0.085, 0.12)),
-            ))
+                }
+                BackgroundColor(Color::srgb(0.065, 0.085, 0.12))
+                Children [
+                    Text(title)
+                    TextFont { font_size: bevy::text::FontSize::Px(15.) }
+                    TextColor(Color::srgb(0.45, 0.77, 1.))
+                    Node { margin: UiRect::bottom(px(4.)) }
+                ]
+            })
             .id();
-        commands.spawn((
-            ChildOf(section),
-            Text::new(title),
-            TextFont {
-                font_size: bevy::text::FontSize::Px(15.),
-                ..default()
-            },
-            TextColor(Color::srgb(0.45, 0.77, 1.)),
-            Node {
-                margin: UiRect::bottom(px(4.)),
-                ..default()
-            },
-        ));
         for (key, action) in rows {
-            let row = commands
-                .spawn((
-                    ChildOf(section),
-                    Node {
-                        column_gap: px(12.),
-                        ..default()
-                    },
-                ))
-                .id();
-            commands.spawn((
-                ChildOf(row),
-                label(key, 12.),
-                Node {
-                    width: px(112.),
-                    flex_shrink: 0.,
-                    ..default()
-                },
-            ));
-            commands.spawn((
-                ChildOf(row),
-                label(action, 12.),
-                Node {
-                    flex_grow: 1.,
-                    min_width: px(0.),
-                    ..default()
-                },
-            ));
+            commands.spawn_scene(bsn! {
+                ChildOf(section)
+                Node { column_gap: px(12.) }
+                Children [
+                    @help_label(key, 12.)
+                    Node { width: px(112.), flex_shrink: 0. }
+                    --
+                    @help_label(action, 12.)
+                    Node { flex_grow: 1., min_width: px(0.) }
+                ]
+            });
         }
     }
-    commands.spawn((
-        ChildOf(dialog),
-        Notice,
-        label("F1 or Esc to close  /  Scroll for more", 12.),
+    commands.spawn_scene(bsn! {
+        ChildOf(dialog)
+        Notice
+        @help_label("F1 or Esc to close  /  Scroll for more", 12.)
         Node {
             padding: UiRect::axes(px(24.), px(16.)),
             flex_shrink: 0.,
-            ..default()
-        },
-    ));
+        }
+    });
+}
+
+fn close_help(_: On<Activate>, mut help: ResMut<HelpMenu>) {
+    help.open = false;
+    help.block_input = true;
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -347,6 +336,20 @@ mod tests {
     struct Edits(usize);
     fn edit_scene(mut edits: ResMut<Edits>) {
         edits.0 += 1;
+    }
+
+    #[test]
+    fn close_button_blocks_input_until_the_next_control_update() {
+        let mut app = App::new();
+        app.insert_resource(HelpMenu {
+            open: true,
+            block_input: false,
+        });
+        let button = app.world_mut().spawn_empty().observe(close_help).id();
+        app.world_mut().trigger(Activate { entity: button });
+        let help = app.world().resource::<HelpMenu>();
+        assert!(!help.open);
+        assert!(help.block_input);
     }
 
     #[test]
