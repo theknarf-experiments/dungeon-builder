@@ -1,13 +1,15 @@
 //! Scene lighting and camera response, driven by the pack manifest's `lighting`
-//! section: clear colour, ambient light, a shadow-casting sun, an optional fill
-//! light, tonemapping, exposure and bloom.
-use crate::pack::{self, GlowDef, Lighting, SunDef, Tonemap};
+//! section (or the level's chosen `lighting_presets` entry): clear colour,
+//! ambient light, a shadow-casting sun, an optional fill light, an environment
+//! map, tonemapping, exposure and bloom.
+use crate::pack::{self, EnvironmentDef, GlowDef, Lighting, SunDef, Tonemap};
 use bevy::{
     camera::Exposure,
     core_pipeline::tonemapping::Tonemapping,
     ecs::system::EntityCommands,
     light::{
-        AmbientLight, CascadeShadowConfigBuilder, DirectionalLightShadowMap, GlobalAmbientLight,
+        AmbientLight, CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight,
+        GlobalAmbientLight,
     },
     post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter},
     prelude::*,
@@ -34,7 +36,116 @@ impl Plugin for LightingPlugin {
             .insert_resource(DirectionalLightShadowMap {
                 size: SHADOW_MAP_SIZE,
             })
-            .add_systems(Startup, spawn_lights);
+            .init_resource::<Preset>()
+            .add_systems(Startup, (spawn_lights, build_environment))
+            .add_systems(
+                Update,
+                (
+                    apply_preset.run_if(resource_changed::<Preset>),
+                    light_cameras,
+                ),
+            );
+    }
+}
+
+/// The lighting preset the level uses, by its manifest name; `None` is the
+/// pack's own `lighting`.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub(crate) struct Preset(pub Option<String>);
+
+impl Preset {
+    pub(crate) fn lighting(&self) -> &'static Lighting {
+        let pack = pack::get();
+        pack.lighting_named(self.0.as_deref())
+            .unwrap_or(&pack.lighting)
+    }
+}
+
+/// Gives the scene and the editor camera the chosen preset's look. Gallery
+/// thumbnails keep the pack's own `lighting`.
+#[allow(clippy::too_many_arguments)]
+fn apply_preset(
+    preset: Res<Preset>,
+    mut commands: Commands,
+    mut clear: ResMut<ClearColor>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut images: ResMut<Assets<Image>>,
+    mut suns: Query<(&mut DirectionalLight, &mut Transform), With<Sun>>,
+    fills: Query<Entity, With<Fill>>,
+    cameras: Query<Entity, With<crate::EditorCamera>>,
+) {
+    let lighting = preset.lighting();
+    let [r, g, b] = lighting.background;
+    clear.0 = Color::srgb(r, g, b);
+    ambient.color = linear(lighting.ambient.color);
+    ambient.brightness = lighting.ambient.brightness;
+    for (mut light, mut transform) in &mut suns {
+        *light = directional(&lighting.sun, lighting.sun.shadows);
+        *transform = sun_transform(lighting.sun.direction);
+    }
+    for fill in &fills {
+        commands.entity(fill).despawn();
+    }
+    if let Some(fill) = &lighting.fill {
+        commands.spawn((
+            Fill,
+            directional(fill, false),
+            sun_transform(fill.direction),
+        ));
+    }
+    for camera in &cameras {
+        let mut camera = commands.entity(camera);
+        camera.remove::<Bloom>();
+        configure_camera(&mut camera, lighting);
+        match &lighting.environment {
+            Some(def) => camera.insert(environment_light(&mut images, def)),
+            None => camera.remove::<EnvironmentMapLight>(),
+        };
+    }
+}
+
+/// The manifest's environment map, shared by every 3D camera.
+#[derive(Resource)]
+struct Environment(EnvironmentMapLight);
+
+fn build_environment(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    if let Some(def) = &pack::get().lighting.environment {
+        commands.insert_resource(Environment(environment_light(&mut images, def)));
+    }
+}
+
+pub(crate) fn environment_light(
+    images: &mut Assets<Image>,
+    def: &EnvironmentDef,
+) -> EnvironmentMapLight {
+    EnvironmentMapLight::hemispherical_gradient(
+        images,
+        linear(def.sky),
+        linear(def.horizon),
+        linear(def.ground),
+    )
+    .with_intensity(def.intensity)
+}
+
+/// 3D cameras other than the editor's that have no environment map yet.
+type UnlitThumbnails = (
+    With<Camera3d>,
+    Without<EnvironmentMapLight>,
+    Without<crate::EditorCamera>,
+);
+
+/// Gives new gallery thumbnail cameras the environment map; the editor
+/// camera gets its preset's in [`apply_preset`].
+fn light_cameras(
+    mut commands: Commands,
+    environment: Option<Res<Environment>>,
+    cameras: Query<Entity, UnlitThumbnails>,
+) {
+    let Some(environment) = environment else {
+        return;
+    };
+    for camera in &cameras {
+        commands.entity(camera).insert(environment.0.clone());
     }
 }
 

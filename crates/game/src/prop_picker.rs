@@ -267,6 +267,7 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
     for (kind, def) in props::types().iter().enumerate() {
         let anchor = Vec3::new(10000. + kind as f32 * 40., 10000., 0.);
         let prop = props::Prop {
+            free: false,
             scale: 1.,
             kind,
             position: anchor.to_array(),
@@ -286,11 +287,11 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
             let model = commands
                 .spawn((
                     ThumbnailModel,
-                    WorldAssetRoot(server.load(crate::pack::get().scene_path(&placement.asset))),
                     Transform::from_translation(Vec3::from_array(placement.position)),
                     RenderLayers::layer(1),
                 ))
                 .id();
+            crate::insert_model(&mut commands.entity(model), &server, &placement.asset);
             if !def.poses.is_empty() {
                 commands.entity(model).insert(crate::PosedProp(kind));
             }

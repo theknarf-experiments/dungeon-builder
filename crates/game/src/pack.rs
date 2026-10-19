@@ -4,6 +4,7 @@
 //! process-wide [`Pack`] that pure functions read through [`get`].
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     ops::Deref,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -19,6 +20,13 @@ pub struct PackManifest {
     pub stairs: Stairs,
     pub doors: Doors,
     pub floors: Floors,
+    /// Ceiling styles room cells can be given; none by default.
+    #[serde(default)]
+    pub ceilings: Ceilings,
+    /// Named models assembled from model files, each part moved and turned.
+    /// Anywhere the manifest names a model it may name a kit entry instead.
+    #[serde(default)]
+    pub kit: BTreeMap<String, Vec<KitPart>>,
     /// Free-positioned props in gallery order. The index is the protocol kind,
     /// so entries are only ever appended.
     #[serde(default)]
@@ -26,6 +34,75 @@ pub struct PackManifest {
     /// Scene lighting and camera response; every field has a default.
     #[serde(default)]
     pub lighting: Lighting,
+    /// Other looks a level can choose instead of `lighting`, by name. Each is a
+    /// complete lighting section with the same defaults.
+    #[serde(default)]
+    pub lighting_presets: BTreeMap<String, Lighting>,
+    /// Changes to the models' materials, by glTF material name.
+    #[serde(default)]
+    pub materials: BTreeMap<String, MaterialDef>,
+}
+
+/// Changes to every glTF material of one name, for looks the model files do
+/// not carry (glass, or glow from a texture the files do not reference).
+/// Every field is optional and leaves the material's own value when absent.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MaterialDef {
+    /// Linear RGBA multiplier for the base colour, each 0..=1.
+    pub base_color: Option<[f32; 4]>,
+    /// Image replacing the base colour texture, named like `emissive_texture`
+    /// (to swap a colour variant of the same atlas).
+    pub base_color_texture: Option<String>,
+    /// Tangent-space normal map (OpenGL convention, as glTF uses), named like
+    /// `emissive_texture`; gives a flat surface relief such as padding.
+    pub normal_map_texture: Option<String>,
+    /// Packed occlusion (R), roughness (G) and metallic (B) map, as glTF uses.
+    pub orm_texture: Option<String>,
+    /// How the base colour's alpha is used.
+    pub alpha: Option<AlphaDef>,
+    pub metallic: Option<f32>,
+    pub roughness: Option<f32>,
+    /// Specular strength of non-metals, 0..=1 (Bevy's default is 0.5); 0
+    /// stops even grazing reflections, for a truly matte black.
+    pub reflectance: Option<f32>,
+    /// Shown at its base colour, ignoring all lighting.
+    pub unlit: Option<bool>,
+    /// Hides every mesh using the material, to drop a part of a model (a
+    /// window's glass and frame, leaving the padded wall behind it).
+    pub hidden: Option<bool>,
+    /// Repeats the material's textures this many times along U and V, so a
+    /// tiling texture shows smaller (finer padding on a larger surface).
+    pub uv_scale: Option<[f32; 2]>,
+    /// Linear RGB emitted light; may exceed 1 to glow brighter.
+    pub emissive: Option<[f32; 3]>,
+    /// Image multiplied with `emissive`, named by file name (found beside the
+    /// models or in `models.textures`).
+    pub emissive_texture: Option<String>,
+}
+
+impl MaterialDef {
+    /// The images the change names, with the field naming each.
+    pub fn textures(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("base_color_texture", self.base_color_texture.as_deref()),
+            ("normal_map_texture", self.normal_map_texture.as_deref()),
+            ("orm_texture", self.orm_texture.as_deref()),
+            ("emissive_texture", self.emissive_texture.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(field, texture)| Some((field, texture?)))
+    }
+}
+
+/// Alpha modes for [`MaterialDef::alpha`].
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub enum AlphaDef {
+    Opaque,
+    /// Transparent, blended by alpha.
+    Blend,
+    /// Opaque where alpha is at least the cutoff, else invisible.
+    Mask(f32),
 }
 
 /// One prop. `id` is its stable protocol name. Without `mount` the prop stands
@@ -41,6 +118,10 @@ pub struct PropDef {
     /// Present for props that hang on a wall section instead of standing on the floor.
     #[serde(default)]
     pub mount: Option<WallMount>,
+    /// Present for props that hang from the ceiling: the model's top sits this
+    /// far below the floor of the storey above (0 for flush).
+    #[serde(default)]
+    pub hang: Option<f32>,
     /// A point light the prop emits, for torches and candles.
     #[serde(default)]
     pub light: Option<PropLight>,
@@ -90,6 +171,9 @@ pub struct PropLight {
     pub range: f32,
     /// Offset of the light from the model origin.
     pub offset: [f32; 3],
+    /// The light casts shadows (costly; best kept to a few key lights).
+    #[serde(default)]
+    pub shadows: bool,
 }
 
 /// How a wall-mounted prop's model origin sits against a wall. The model's +Z
@@ -112,19 +196,79 @@ impl PropDef {
     }
 }
 
+/// One model file in a [`PackManifest::kit`] entry.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KitPart {
+    /// Model file, by name (see [`Models`]); never another kit entry.
+    pub model: String,
+    /// Where the part's origin sits in the entry, applied last.
+    #[serde(default)]
+    pub offset: [f32; 3],
+    /// Quarter turns about Y (each maps +X to -Z), applied after `rotation`.
+    #[serde(default)]
+    pub turns: u8,
+    /// Free rotation in degrees about X, then Y, then Z, applied after
+    /// `scale`, to lay a model on its side or tilt it.
+    #[serde(default)]
+    pub rotation: [f32; 3],
+    /// The point (in the model's own space) that `rotation` turns about, such
+    /// as the bottom edge of a wall tilted into a sloping ceiling.
+    #[serde(default)]
+    pub pivot: [f32; 3],
+    /// Scale along the model's own X, Y and Z, applied first, to stretch a
+    /// model to the grid (a stair to the storey height).
+    #[serde(default = "unit_scale")]
+    pub scale: [f32; 3],
+    /// Material changes for this part only (by glTF material name), on top of
+    /// the pack-wide `materials`, so one model can look different here.
+    #[serde(default)]
+    pub materials: BTreeMap<String, MaterialDef>,
+}
+
+fn unit_scale() -> [f32; 3] {
+    [1.; 3]
+}
+
+impl KitPart {
+    /// The part's transform within its kit entry.
+    pub fn transform(&self) -> bevy::math::Mat4 {
+        use bevy::math::{EulerRot, Mat4, Quat, Vec3};
+        let [x, y, z] = self.rotation.map(f32::to_radians);
+        let pivot = Vec3::from_array(self.pivot);
+        let tilt = Mat4::from_translation(pivot)
+            * Mat4::from_quat(Quat::from_euler(EulerRot::ZYX, z, y, x))
+            * Mat4::from_translation(-pivot);
+        Mat4::from_rotation_translation(
+            Quat::from_rotation_y(self.turns as f32 * std::f32::consts::FRAC_PI_2),
+            Vec3::from_array(self.offset),
+        ) * tilt
+            * Mat4::from_scale(Vec3::from_array(self.scale))
+    }
+}
+
 /// Axis-aligned model bounds, as (min, max).
 pub type Bounds = (bevy::math::Vec3, bevy::math::Vec3);
 
+/// Where the model files live. A model is named by its file stem when that is
+/// unique anywhere below `dir`, or else by its path below `dir` without the
+/// extension (`Walls/Wall_Straight`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Models {
-    /// Directory holding the model files, relative to the manifest.
+    /// Directory holding the model files (searched recursively), relative to
+    /// the manifest.
     pub dir: PathBuf,
     #[serde(default = "default_extension")]
     pub extension: String,
     /// Index of the glTF scene to spawn and collide with.
     #[serde(default)]
     pub scene: usize,
+    /// Directories, relative to the manifest, searched by file name for any
+    /// file a model references that is missing beside it (such as textures
+    /// shipped in a separate folder).
+    #[serde(default)]
+    pub textures: Vec<PathBuf>,
 }
 
 fn default_extension() -> String {
@@ -157,10 +301,47 @@ pub struct Walls {
     pub clearance_half_depth: f32,
     /// Full thickness of the selected-wall highlight.
     pub highlight_depth: f32,
-    pub junctions: Junctions,
+    /// Plain walls as edge-centred sections joined by vertex models. Give
+    /// either this or `sides`.
+    #[serde(default, deserialize_with = "plain_some")]
+    pub junctions: Option<Junctions>,
+    /// Plain walls as models along the sides of the room cells.
+    #[serde(default, deserialize_with = "plain_some")]
+    pub sides: Option<Sides>,
     /// Section models an edge can be converted to, in editor order. The first
     /// entry is the plain wall, which means "no override".
     pub styles: Vec<WallStyleDef>,
+}
+
+impl Walls {
+    /// Whether wall models stand along cell sides (`sides`) rather than
+    /// centred on the edges (`junctions`).
+    pub fn cell_sides(&self) -> bool {
+        self.sides.is_some()
+    }
+}
+
+/// Plain wall models for walls laid along cell sides. Each wall edge belongs to
+/// the room cell beside it (the one with the larger coordinate when both are
+/// room cells), and its models stand on that cell: their origin is the cell
+/// centre at floor level. Unrotated, `straight` (and every wall style) runs
+/// along the cell's north (-Z) side and faces +Z into the cell; the corners
+/// run along its north and west sides.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sides {
+    /// One plain wall side.
+    pub straight: String,
+    /// Two plain wall sides meeting at a cell corner inside the room. Without
+    /// it the corner gets two straights.
+    #[serde(default, deserialize_with = "plain_some")]
+    pub inner_corner: Option<String>,
+    /// A room corner that juts out: plain walls on two sides of a cell outside
+    /// the room, owned by two different room cells. The model stands on the
+    /// outside cell and faces away from it. Without it the corner gets two
+    /// straights.
+    #[serde(default, deserialize_with = "plain_some")]
+    pub outer_corner: Option<String>,
 }
 
 /// One wall section style. `id` is its stable protocol name.
@@ -178,6 +359,26 @@ pub struct WallStyleDef {
     /// No model at all: the edge is left open, with no wall or collision.
     #[serde(default)]
     pub open: bool,
+    /// With `walls.sides`: the corner model where two sides of a cell with
+    /// this style meet (see [`Sides::inner_corner`]).
+    #[serde(default, deserialize_with = "plain_some")]
+    pub inner_corner: Option<String>,
+    /// With `walls.sides`: the outer corner model for two sides of this style
+    /// (see [`Sides::outer_corner`]).
+    #[serde(default, deserialize_with = "plain_some")]
+    pub outer_corner: Option<String>,
+}
+
+impl WallStyleDef {
+    /// The style's corner models, with the field naming each.
+    pub fn corners(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("inner_corner", self.inner_corner.as_deref()),
+            ("outer_corner", self.outer_corner.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(field, asset)| Some((field, asset?)))
+    }
 }
 
 /// Models placed on grid vertices where plain wall edges meet, by arm count.
@@ -327,10 +528,15 @@ pub struct Ramp {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Doors {
-    /// Model nodes whose name ends with this are the swinging leaf.
+    /// Model nodes whose name ends with this are the door leaves.
     pub leaf_suffix: String,
     /// Open leaf rotation about Y, in quarter turns (negative is clockwise).
+    #[serde(default)]
     pub open_quarter_turns: i8,
+    /// Open leaf translation in the leaf's own space, for sliding doors;
+    /// applied after the rotation.
+    #[serde(default)]
+    pub slide: [f32; 3],
     /// Players closer than this to a door's centre cannot close it.
     pub clearance: f32,
 }
@@ -341,6 +547,27 @@ pub struct Doors {
 pub struct Floors {
     /// Styles in editor order. The first entry is the default for unpainted cells.
     pub styles: Vec<FloorStyleDef>,
+}
+
+/// Ceilings: a model laid one storey above a room cell, under no floor of the
+/// storey above.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ceilings {
+    /// Styles in editor order; the index is the protocol style, so entries are
+    /// only ever appended.
+    #[serde(default)]
+    pub styles: Vec<CeilingStyleDef>,
+}
+
+/// One ceiling style. `label` is its stable protocol name.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CeilingStyleDef {
+    pub label: String,
+    /// Model whose origin is placed at the cell centre one `floor_step` up,
+    /// such as a floor tile seen from below.
+    pub asset: String,
 }
 
 /// One floor style. `label` is its stable protocol name.
@@ -484,6 +711,9 @@ pub struct Lighting {
     pub exposure_ev100: f32,
     /// Optional glow around very bright pixels such as torch flames.
     pub bloom: Option<GlowDef>,
+    /// Optional surroundings that every surface reflects and is lit by.
+    /// Metallic materials look black without it.
+    pub environment: Option<EnvironmentDef>,
 }
 
 /// The editor's plain look, used for whatever a pack leaves out: a dark blue
@@ -500,6 +730,29 @@ impl Default for Lighting {
             tonemapping: Tonemap::TonyMcMapface,
             exposure_ev100: 9.7,
             bloom: None,
+            environment: None,
+        }
+    }
+}
+
+/// An environment map fading from `sky` above through `horizon` to `ground`
+/// below. Colours are linear RGB, each 0..=1; `intensity` is in cd/m².
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EnvironmentDef {
+    pub sky: [f32; 3],
+    pub horizon: [f32; 3],
+    pub ground: [f32; 3],
+    pub intensity: f32,
+}
+
+impl Default for EnvironmentDef {
+    fn default() -> Self {
+        EnvironmentDef {
+            sky: [1.0, 1.0, 1.0],
+            horizon: [0.6, 0.6, 0.6],
+            ground: [0.2, 0.2, 0.2],
+            intensity: 500.,
         }
     }
 }
@@ -596,6 +849,72 @@ pub struct Pack {
     prop_bounds: OnceLock<Vec<Result<Bounds, String>>>,
     /// Stair styles resolved from `stairs`, in editor order.
     stair_styles: Vec<StairStyleDef>,
+    /// Model files below the models directory, read on first use.
+    files: OnceLock<ModelIndex>,
+}
+
+/// The model files below [`Pack::models_dir`], by the names they can be given.
+#[derive(Debug, Default)]
+struct ModelIndex {
+    /// Path below the models directory, by stem or by extensionless path.
+    paths: BTreeMap<String, PathBuf>,
+    /// Stems shared by several files, which must be named by path.
+    ambiguous: BTreeMap<String, Vec<PathBuf>>,
+}
+
+impl ModelIndex {
+    fn build(dir: &Path, extension: &str) -> ModelIndex {
+        let mut files = vec![];
+        let mut pending = vec![PathBuf::new()];
+        while let Some(relative) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(dir.join(&relative)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = relative.join(entry.file_name());
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|e| e == extension) {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        let mut index = ModelIndex::default();
+        let mut stems: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for file in files {
+            let name = file.with_extension("");
+            let key = name
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if let Some(stem) = name.file_name() {
+                stems
+                    .entry(stem.to_string_lossy().into_owned())
+                    .or_default()
+                    .push(file.clone());
+            }
+            index.paths.insert(key, file);
+        }
+        for (stem, files) in stems {
+            if files.len() == 1 {
+                index.paths.entry(stem).or_insert_with(|| files[0].clone());
+            } else if !index.paths.contains_key(&stem) {
+                index.ambiguous.insert(stem, files);
+            }
+        }
+        index
+    }
+}
+
+/// One model file of a placed asset, with its transform within the asset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AssetPart<'a> {
+    pub model: &'a str,
+    pub transform: bevy::math::Mat4,
+    /// The part's own material changes, if it has any.
+    pub materials: Option<&'a BTreeMap<String, MaterialDef>>,
 }
 
 impl Deref for Pack {
@@ -634,17 +953,53 @@ impl Pack {
         if manifest.models.extension.is_empty() {
             return Err("models.extension must not be empty".into());
         }
-        validate_junctions(&manifest.walls.junctions)?;
-        validate_wall_styles(&manifest.walls.styles)?;
+        match (&manifest.walls.junctions, &manifest.walls.sides) {
+            (Some(junctions), None) => validate_junctions(junctions)?,
+            (None, Some(sides)) => validate_sides(sides)?,
+            _ => return Err("walls: give exactly one of junctions or sides".into()),
+        }
+        if !manifest.doors.slide.iter().all(|v| v.is_finite()) {
+            return Err("doors.slide must be finite".into());
+        }
+        validate_kit(&manifest.kit)?;
+        validate_wall_styles(&manifest.walls)?;
         validate_floor_styles(&manifest.floors.styles)?;
+        validate_ids(
+            "ceilings.styles",
+            "label",
+            manifest.ceilings.styles.iter().map(|s| s.label.as_str()),
+        )?;
+        if let Some(i) = manifest
+            .ceilings
+            .styles
+            .iter()
+            .position(|s| s.asset.is_empty())
+        {
+            return Err(format!("ceilings.styles[{i}].asset must not be empty"));
+        }
         validate_props(&manifest.props)?;
         validate_lighting(&manifest.lighting)?;
+        validate_ids(
+            "lighting_presets",
+            "name",
+            manifest.lighting_presets.keys().map(String::as_str),
+        )?;
+        for (name, lighting) in &manifest.lighting_presets {
+            if normalize(name) == "default" {
+                return Err(
+                    "lighting_presets cannot use the name \"default\"; it means `lighting`".into(),
+                );
+            }
+            validate_lighting(lighting).map_err(|e| format!("lighting_presets.\"{name}\": {e}"))?;
+        }
+        validate_materials("materials", &manifest.materials)?;
         let stair_styles = resolve_stair_styles(&manifest.stairs, &manifest.grid, &manifest.walls)?;
         Ok(Pack {
             manifest,
             root,
             prop_bounds: OnceLock::new(),
             stair_styles,
+            files: OnceLock::new(),
         })
     }
 
@@ -670,18 +1025,31 @@ impl Pack {
                 pack.name
             ));
         }
-        let junctions = pack
-            .walls
-            .junctions
-            .entries()
-            .map(|(name, def)| (format!("walls.junctions.{name}.asset"), &def.asset));
+        let junctions = pack.walls.junctions.iter().flat_map(|j| {
+            j.entries()
+                .map(|(name, def)| (format!("walls.junctions.{name}.asset"), &def.asset))
+        });
+        let sides = pack.walls.sides.iter().flat_map(|s| {
+            [
+                ("straight", Some(&s.straight)),
+                ("inner_corner", s.inner_corner.as_ref()),
+                ("outer_corner", s.outer_corner.as_ref()),
+            ]
+            .into_iter()
+            .filter_map(|(name, asset)| Some((format!("walls.sides.{name}"), asset?)))
+        });
         let styles = pack
             .walls
             .styles
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.open)
-            .map(|(i, s)| (format!("walls.styles[{i}].asset"), &s.asset));
+            .flat_map(|(i, s)| {
+                std::iter::once((format!("walls.styles[{i}].asset"), s.asset.as_str())).chain(
+                    s.corners()
+                        .map(move |(field, asset)| (format!("walls.styles[{i}].{field}"), asset)),
+                )
+            });
         let floors = pack.floors.styles.iter().enumerate().flat_map(|(i, s)| {
             s.assets()
                 .into_iter()
@@ -703,29 +1071,188 @@ impl Pack {
         .into_iter()
         .chain(stairs)
         .chain(junctions.map(|(f, a)| (f, a.as_str())))
-        .chain(styles.map(|(f, a)| (f, a.as_str())))
+        .chain(sides.map(|(f, a)| (f, a.as_str())))
+        .chain(styles)
         .chain(floors)
+        .chain(
+            pack.ceilings
+                .styles
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("ceilings.styles[{i}].asset"), s.asset.as_str())),
+        ) {
+            pack.check_asset(asset)
+                .map_err(|e| format!("{}: {field} {e}", path.display()))?;
+        }
+        for (name, parts) in &pack.kit {
+            for (i, part) in parts.iter().enumerate() {
+                pack.check_model(&part.model)
+                    .map_err(|e| format!("{}: kit.\"{name}\"[{i}].model {e}", path.display()))?;
+            }
+        }
+        let part_materials = pack.kit.iter().flat_map(|(entry, parts)| {
+            parts.iter().enumerate().flat_map(move |(i, part)| {
+                part.materials
+                    .iter()
+                    .map(move |(name, def)| (format!("kit.\"{entry}\"[{i}].materials"), name, def))
+            })
+        });
+        for (list, name, def) in pack
+            .materials
+            .iter()
+            .map(|(name, def)| ("materials".to_string(), name, def))
+            .chain(part_materials)
         {
-            let file = pack.model_file(asset);
-            if !file.is_file() {
+            for (field, texture) in def.textures() {
+                if !std::iter::once(pack.models_dir())
+                    .chain(pack.texture_dirs())
+                    .any(|dir| dir.join(texture).is_file())
+                {
+                    return Err(format!(
+                        "{}: {list}.\"{name}\".{field} {texture} is not beside the models or in models.textures",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        for dir in &pack.models.textures {
+            if !pack.root.join(dir).is_dir() {
                 return Err(format!(
-                    "{}: {field} model {} does not exist",
+                    "{}: models.textures {} is not a directory",
                     path.display(),
-                    file.display()
+                    pack.root.join(dir).display()
                 ));
             }
         }
         Ok(pack)
     }
 
+    /// Checks that every model file `asset` places exists.
+    fn check_asset(&self, asset: &str) -> Result<(), String> {
+        self.parts(asset)
+            .iter()
+            .try_for_each(|part| self.check_model(part.model))
+    }
+
+    /// Checks that the model file named `model` exists and is named unambiguously.
+    fn check_model(&self, model: &str) -> Result<(), String> {
+        if let Some(files) = self.index().ambiguous.get(model) {
+            let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
+            return Err(format!(
+                "model \"{model}\" matches several files ({}); name it by its path below models.dir",
+                files.join(", ")
+            ));
+        }
+        let file = self.model_file(model);
+        if !file.is_file() {
+            return Err(format!("model {} does not exist", file.display()));
+        }
+        Ok(())
+    }
+
+    fn index(&self) -> &ModelIndex {
+        self.files
+            .get_or_init(|| ModelIndex::build(&self.models_dir(), &self.models.extension))
+    }
+
+    /// The model files `asset` places: the parts of the kit entry of that
+    /// name, or else the single model file named `asset`.
+    pub fn parts<'a>(&'a self, asset: &'a str) -> Vec<AssetPart<'a>> {
+        match self.kit.get(asset) {
+            Some(parts) => parts
+                .iter()
+                .map(|p| AssetPart {
+                    model: &p.model,
+                    transform: p.transform(),
+                    materials: (!p.materials.is_empty()).then_some(&p.materials),
+                })
+                .collect(),
+            None => vec![AssetPart {
+                model: asset,
+                transform: bevy::math::Mat4::IDENTITY,
+                materials: None,
+            }],
+        }
+    }
+
+    /// Bounds of everything `asset` places, in the asset's own space.
+    pub fn asset_bounds(&self, asset: &str) -> Result<Bounds, String> {
+        let mut min = bevy::math::Vec3::INFINITY;
+        let mut max = bevy::math::Vec3::NEG_INFINITY;
+        for part in self.parts(asset) {
+            let (lo, hi) = crate::physics::model_bounds(self, &self.model_file(part.model))?;
+            for x in [lo.x, hi.x] {
+                for y in [lo.y, hi.y] {
+                    for z in [lo.z, hi.z] {
+                        let p = part
+                            .transform
+                            .transform_point3(bevy::math::Vec3::new(x, y, z));
+                        min = min.min(p);
+                        max = max.max(p);
+                    }
+                }
+            }
+        }
+        Ok((min, max))
+    }
+
+    /// The lighting preset named `name` (compared ignoring case and
+    /// punctuation), or the pack's `lighting` for `None` or "default".
+    pub fn lighting_named(&self, name: Option<&str>) -> Option<&Lighting> {
+        let Some(name) = name.filter(|n| normalize(n) != "default") else {
+            return Some(&self.lighting);
+        };
+        let wanted = normalize(name);
+        self.lighting_presets
+            .iter()
+            .find(|(n, _)| normalize(n) == wanted)
+            .map(|(_, l)| l)
+    }
+
+    /// The preset's name as the manifest spells it, or `None` for the default.
+    pub fn lighting_name(&self, name: &str) -> Option<&str> {
+        let wanted = normalize(name);
+        self.lighting_presets
+            .keys()
+            .find(|n| normalize(n) == wanted)
+            .map(String::as_str)
+    }
+
+    /// Whether any material changes exist, pack-wide or on a kit part.
+    pub fn changes_materials(&self) -> bool {
+        !self.materials.is_empty()
+            || self
+                .kit
+                .values()
+                .flatten()
+                .any(|part| !part.materials.is_empty())
+    }
+
+    /// Absolute directories searched for files missing beside a model.
+    pub fn texture_dirs(&self) -> Vec<PathBuf> {
+        self.models
+            .textures
+            .iter()
+            .map(|dir| self.root.join(dir))
+            .collect()
+    }
+
     pub fn models_dir(&self) -> PathBuf {
         self.root.join(&self.models.dir)
     }
 
-    /// Path on disk of the model for `asset`.
-    pub fn model_file(&self, asset: &str) -> PathBuf {
-        self.models_dir()
-            .join(format!("{asset}.{}", self.models.extension))
+    /// Path below [`Pack::models_dir`] of the model file named `model`.
+    fn model_path(&self, model: &str) -> PathBuf {
+        self.index()
+            .paths
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(format!("{model}.{}", self.models.extension)))
+    }
+
+    /// Path on disk of the model file named `model` (not a kit entry).
+    pub fn model_file(&self, model: &str) -> PathBuf {
+        self.models_dir().join(self.model_path(model))
     }
 
     /// Stair styles in editor order; style 0 is the default.
@@ -748,12 +1275,23 @@ impl Pack {
         self.doors.open_quarter_turns as f32 * std::f32::consts::FRAC_PI_2
     }
 
-    /// Bevy asset path (relative to [`Pack::models_dir`]) of the scene for `asset`.
-    pub fn scene_path(&self, asset: &str) -> String {
-        format!(
-            "{asset}.{}#Scene{}",
-            self.models.extension, self.models.scene
+    /// An open door leaf's transform relative to its closed one.
+    pub fn door_open(&self) -> bevy::math::Mat4 {
+        bevy::math::Mat4::from_rotation_translation(
+            bevy::math::Quat::from_rotation_y(self.door_open_angle()),
+            bevy::math::Vec3::from_array(self.doors.slide),
         )
+    }
+
+    /// Bevy asset path (relative to [`Pack::models_dir`]) of the scene in the
+    /// model file named `model`.
+    pub fn scene_path(&self, model: &str) -> String {
+        let path = self.model_path(model);
+        let path: Vec<_> = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect();
+        format!("{}#Scene{}", path.join("/"), self.models.scene)
     }
 
     /// Model bounds of prop `kind`, or `None` for an unknown kind or a model
@@ -764,8 +1302,7 @@ impl Pack {
                 self.props
                     .iter()
                     .map(|def| {
-                        let bounds =
-                            crate::physics::model_bounds(self, &self.model_file(def.model()));
+                        let bounds = self.asset_bounds(def.model());
                         if let Err(e) = &bounds {
                             bevy::log::warn!("Prop \"{}\" is unavailable: {e}", def.id);
                         }
@@ -822,6 +1359,14 @@ fn validate_props(props: &[PropDef]) -> Result<(), String> {
         }
         if prop.model().is_empty() {
             return Err(format!("props[{i}].model must not be empty"));
+        }
+        if let Some(hang) = prop.hang {
+            if prop.mount.is_some() {
+                return Err(format!("props[{i}] cannot both hang and mount on a wall"));
+            }
+            if !(hang.is_finite() && hang >= 0.) {
+                return Err(format!("props[{i}].hang must be at least 0, got {hang}"));
+            }
         }
         if let Some(mount) = prop.mount
             && !(mount.height.is_finite() && mount.inset.is_finite())
@@ -898,6 +1443,12 @@ fn validate_lighting(lighting: &Lighting) -> Result<(), String> {
             lighting.exposure_ev100
         ));
     }
+    if let Some(environment) = &lighting.environment {
+        color("lighting.environment.sky", environment.sky)?;
+        color("lighting.environment.horizon", environment.horizon)?;
+        color("lighting.environment.ground", environment.ground)?;
+        non_negative("lighting.environment.intensity", environment.intensity)?;
+    }
     if let Some(bloom) = &lighting.bloom {
         non_negative("lighting.bloom.intensity", bloom.intensity)?;
         non_negative("lighting.bloom.threshold", bloom.threshold)?;
@@ -909,7 +1460,8 @@ fn validate_lighting(lighting: &Lighting) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_wall_styles(styles: &[WallStyleDef]) -> Result<(), String> {
+fn validate_wall_styles(walls: &Walls) -> Result<(), String> {
+    let styles = &walls.styles;
     if styles.is_empty() {
         return Err("walls.styles must not be empty; the first entry is the plain wall".into());
     }
@@ -933,6 +1485,26 @@ fn validate_wall_styles(styles: &[WallStyleDef]) -> Result<(), String> {
             }
         } else if style.asset.is_empty() {
             return Err(format!("walls.styles[{i}].asset must not be empty"));
+        }
+        for (field, asset) in style.corners() {
+            if i == 0 {
+                return Err(format!(
+                    "walls.styles[0] is the plain wall; give its {field} in walls.sides"
+                ));
+            }
+            if !walls.cell_sides() {
+                return Err(format!(
+                    "walls.styles[{i}].{field} needs the walls.sides layout"
+                ));
+            }
+            if style.open || style.door {
+                return Err(format!(
+                    "walls.styles[{i}] is open or a door and cannot have an {field}"
+                ));
+            }
+            if asset.is_empty() {
+                return Err(format!("walls.styles[{i}].{field} must not be empty"));
+            }
         }
     }
     validate_ids("walls.styles", "id", styles.iter().map(|s| s.id.as_str()))
@@ -1190,6 +1762,110 @@ fn resolve_stair_styles(
     Ok(styles.into_iter().map(|(_, s)| s).collect())
 }
 
+/// Checks that material changes are in range; `list` names the map in errors.
+fn validate_materials(list: &str, materials: &BTreeMap<String, MaterialDef>) -> Result<(), String> {
+    for (name, def) in materials {
+        let field = |f: &str| format!("{list}.\"{name}\".{f}");
+        let unit = |v: &f32| (0. ..=1.).contains(v);
+        if def.base_color.is_some_and(|c| !c.iter().all(unit)) {
+            return Err(format!(
+                "{} components must be in 0..=1",
+                field("base_color")
+            ));
+        }
+        for (f, v) in [
+            ("metallic", def.metallic),
+            ("roughness", def.roughness),
+            ("reflectance", def.reflectance),
+        ] {
+            if v.is_some_and(|v| !unit(&v)) {
+                return Err(format!("{} must be in 0..=1", field(f)));
+            }
+        }
+        if let Some(AlphaDef::Mask(cutoff)) = def.alpha
+            && !unit(&cutoff)
+        {
+            return Err(format!("{} cutoff must be in 0..=1", field("alpha")));
+        }
+        if def
+            .uv_scale
+            .is_some_and(|s| !s.iter().all(|v| v.is_finite() && *v > 0.))
+        {
+            return Err(format!("{} must be greater than 0", field("uv_scale")));
+        }
+        if def
+            .emissive
+            .is_some_and(|c| !c.iter().all(|v| v.is_finite() && *v >= 0.))
+        {
+            return Err(format!(
+                "{} components must be at least 0",
+                field("emissive")
+            ));
+        }
+        for (f, texture) in def.textures() {
+            if texture.is_empty() {
+                return Err(format!("{} must not be empty", field(f)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that the cell-side wall models are named.
+fn validate_sides(sides: &Sides) -> Result<(), String> {
+    for (name, asset) in [
+        ("straight", Some(&sides.straight)),
+        ("inner_corner", sides.inner_corner.as_ref()),
+        ("outer_corner", sides.outer_corner.as_ref()),
+    ] {
+        if asset.is_some_and(|a| a.is_empty()) {
+            return Err(format!("walls.sides.{name} must not be empty"));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that kit entries have parts naming model files, with sane transforms.
+fn validate_kit(kit: &BTreeMap<String, Vec<KitPart>>) -> Result<(), String> {
+    for (name, parts) in kit {
+        if name.is_empty() {
+            return Err("kit entry names must not be empty".into());
+        }
+        if parts.is_empty() {
+            return Err(format!("kit.\"{name}\" must have at least one part"));
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let field = format!("kit.\"{name}\"[{i}]");
+            if part.model.is_empty() {
+                return Err(format!("{field}.model must not be empty"));
+            }
+            if kit.contains_key(&part.model) {
+                return Err(format!(
+                    "{field}.model \"{}\" is a kit entry; parts must name model files",
+                    part.model
+                ));
+            }
+            if part.turns > 3 {
+                return Err(format!("{field}.turns must be 0 to 3, got {}", part.turns));
+            }
+            if !part
+                .offset
+                .iter()
+                .chain(&part.rotation)
+                .chain(&part.pivot)
+                .all(|v| v.is_finite())
+            {
+                return Err(format!("{field}.offset, rotation and pivot must be finite"));
+            }
+            if !part.scale.iter().all(|v| v.is_finite() && *v > 0.) {
+                return Err(format!("{field}.scale must be greater than 0"));
+            }
+            validate_materials(&format!("{field}.materials"), &part.materials)?;
+        }
+    }
+    Ok(())
+}
+
 /// Checks that each junction's `base_mask` has the shape its slot implies.
 fn validate_junctions(junctions: &Junctions) -> Result<(), String> {
     for (name, def) in junctions.entries() {
@@ -1263,9 +1939,7 @@ mod tests {
     /// stair under-floor is tile-sized and the straight junction is one wall high.
     fn check_manifest_against_models(p: &Pack) {
         let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        let bounds = |asset: &str| {
-            crate::physics::model_bounds(p, &p.model_file(asset)).unwrap_or_else(|e| panic!("{e}"))
-        };
+        let bounds = |asset: &str| p.asset_bounds(asset).unwrap_or_else(|e| panic!("{e}"));
         let (min, max) = bounds(&p.stairs.under_floor);
         assert!(
             close(max.x - min.x, p.grid.tile),
@@ -1275,10 +1949,15 @@ mod tests {
             close(max.y, p.grid.floor_surface),
             "stairs.under_floor vs grid.floor_surface: {min} {max}"
         );
-        let (_, max) = bounds(&p.walls.junctions.straight.asset);
+        let straight = match (&p.walls.junctions, &p.walls.sides) {
+            (Some(junctions), _) => &junctions.straight.asset,
+            (_, Some(sides)) => &sides.straight,
+            _ => unreachable!(),
+        };
+        let (_, max) = bounds(straight);
         assert!(
             close(max.y, p.walls.height),
-            "walls.junctions.straight vs walls.height: {max}"
+            "plain straight wall {straight} vs walls.height: {max}"
         );
         for (i, s) in p.stair_styles().iter().enumerate() {
             let (min, max) = bounds(&s.asset);
@@ -1337,8 +2016,196 @@ mod tests {
     fn kaykit_manifest_matches_models() {
         let p = get();
         assert_eq!(p.stairs.under_floor, "floor_tile_large");
-        assert_eq!(p.walls.junctions.straight.asset, "wall");
+        assert_eq!(p.walls.junctions.as_ref().unwrap().straight.asset, "wall");
         check_manifest_against_models(p);
+    }
+
+    fn scifi_path() -> PathBuf {
+        crate::project_root().join("packs/scifi.ron")
+    }
+
+    #[test]
+    fn scifi_manifest_matches_models() {
+        let p = Pack::load(&scifi_path()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(p.name, "Quaternius Modular SciFi MegaKit");
+        assert!(p.walls.cell_sides());
+        // Models are found in the kit's category folders.
+        assert_eq!(
+            p.scene_path("WallBand_Straight"),
+            "Walls/WallBand_Straight.gltf#Scene0"
+        );
+        assert_eq!(
+            p.scene_path("Walls/WallBand_Straight"),
+            p.scene_path("WallBand_Straight")
+        );
+        check_manifest_against_models(&p);
+    }
+
+    #[test]
+    fn kit_entries_compose_their_parts() {
+        let p = Pack::load(&scifi_path()).unwrap();
+        let parts = p.parts("door");
+        assert_eq!(
+            parts.iter().map(|part| part.model).collect::<Vec<_>>(),
+            ["Door_Frame_Square", "Door_Simple", "Door_Simple"]
+        );
+        // The mirrored leaf is turned half way round about the wall line.
+        let leaf = parts[2]
+            .transform
+            .transform_point3(bevy::math::Vec3::new(-1., 0., 0.));
+        assert!(
+            leaf.abs_diff_eq(bevy::math::Vec3::new(1., 0., -2.), 1e-5),
+            "{leaf}"
+        );
+        // A model file that is not a kit entry is its own single part.
+        assert_eq!(p.parts("Prop_Chest").len(), 1);
+        // The straight wall turns onto the north side of its cell.
+        let (min, max) = p.asset_bounds("wall").unwrap();
+        assert!((min.z + 2.2).abs() < 0.01 && max.z < -1.7, "{min} {max}");
+        assert!(
+            (min.x + 2.).abs() < 0.01 && (max.x - 2.).abs() < 0.01,
+            "{min} {max}"
+        );
+    }
+
+    #[test]
+    fn lighting_presets_resolve_by_name() {
+        let p = Pack::load(&scifi_path()).unwrap();
+        let interior = p.lighting_named(Some("interior")).unwrap();
+        assert_eq!(interior, &p.lighting_presets["Interior"]);
+        assert_eq!(p.lighting_name("specimen-LAB"), Some("Specimen lab"));
+        assert_eq!(p.lighting_named(Some("Default")), Some(&p.lighting));
+        assert_eq!(p.lighting_named(None), Some(&p.lighting));
+        assert_eq!(p.lighting_named(Some("disco")), None);
+
+        let tiny = tiny_text();
+        let parse = |presets: &str| {
+            let text = tiny.replacen(
+                "props: [",
+                &format!("lighting_presets: {{{presets}}}, props: ["),
+                1,
+            );
+            assert_ne!(text, tiny);
+            Pack::parse(&text, PathBuf::new()).unwrap_err()
+        };
+        let error = parse("\"Default\": ()");
+        assert!(error.contains("default"), "{error}");
+        let error = parse("\"Night\": (exposure_ev100: inf)");
+        assert!(
+            error.contains("lighting_presets.\"Night\": lighting.exposure_ev100"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn material_validation_errors() {
+        let tiny = tiny_text();
+        let parse = |materials: &str| {
+            let text = tiny.replacen(
+                "props: [",
+                &format!("materials: {{{materials}}}, props: ["),
+                1,
+            );
+            assert_ne!(text, tiny);
+            Pack::parse(&text, PathBuf::new())
+        };
+        parse("\"glass\": (alpha: Some(Blend), base_color: Some((1.0, 1.0, 1.0, 0.3)))").unwrap();
+        for (def, field) in [
+            ("(base_color: Some((2.0, 0.0, 0.0, 1.0)))", "base_color"),
+            ("(roughness: Some(-1.0))", "roughness"),
+            ("(alpha: Some(Mask(1.5)))", "alpha"),
+            ("(emissive: Some((-1.0, 0.0, 0.0)))", "emissive"),
+            ("(emissive_texture: Some(\"\"))", "emissive_texture"),
+        ] {
+            let error = parse(&format!("\"m\": {def}")).unwrap_err();
+            assert!(
+                error.contains(&format!("materials.\"m\".{field}")),
+                "{def}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn kit_part_rotation_turns_before_quarter_turns() {
+        let part = KitPart {
+            model: "barrel".into(),
+            offset: [0., 0., 0.],
+            turns: 1,
+            rotation: [0., 0., 90.],
+            pivot: [0.; 3],
+            scale: [1.; 3],
+            materials: BTreeMap::new(),
+        };
+        // About Z, +Y goes to -X; a quarter turn then takes -X to +Z.
+        let up = part.transform().transform_vector3(bevy::math::Vec3::Y);
+        assert!(up.abs_diff_eq(bevy::math::Vec3::Z, 1e-5), "{up}");
+        // Turning about a pivot leaves the pivot in place.
+        let tilted = KitPart {
+            turns: 0,
+            pivot: [-2., 0., 0.],
+            rotation: [0., 0., -50.],
+            ..part
+        };
+        let base = tilted
+            .transform()
+            .transform_point3(bevy::math::Vec3::new(-2., 0., 1.));
+        assert!(
+            base.abs_diff_eq(bevy::math::Vec3::new(-2., 0., 1.), 1e-5),
+            "{base}"
+        );
+    }
+
+    #[test]
+    fn kit_validation_errors() {
+        let tiny = tiny_text();
+        let parse = |kit: &str| {
+            let text = tiny.replacen("props: [", &format!("kit: {{{kit}}}, props: ["), 1);
+            assert_ne!(text, tiny);
+            Pack::parse(&text, PathBuf::new()).unwrap_err()
+        };
+        let error = parse("\"a\": []");
+        assert!(
+            error.contains("kit.\"a\" must have at least one part"),
+            "{error}"
+        );
+        let error = parse("\"a\": [(model: \"chest\", turns: 4)]");
+        assert!(error.contains("kit.\"a\"[0].turns"), "{error}");
+        let error = parse("\"a\": [(model: \"b\")], \"b\": [(model: \"chest\")]");
+        assert!(error.contains("is a kit entry"), "{error}");
+        let error = parse("\"a\": [(model: \"chest\", scale: (1.0, 0.0, 1.0))]");
+        assert!(error.contains("kit.\"a\"[0].scale"), "{error}");
+        let error =
+            parse("\"a\": [(model: \"chest\", materials: {\"glass\": (roughness: Some(2.0))})]");
+        assert!(
+            error.contains("kit.\"a\"[0].materials.\"glass\".roughness"),
+            "{error}"
+        );
+        let error = parse("\"a\": [(model: \"chest\", pivot: (inf, 0.0, 0.0))]");
+        assert!(
+            error.contains("kit.\"a\"[0].offset, rotation and pivot"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn wall_layout_is_junctions_or_sides() {
+        let both = tiny_text().replacen(
+            "styles: [\n            (id: \"Plain\"",
+            "sides: (straight: \"wall\"),\n        styles: [\n            (id: \"Plain\"",
+            1,
+        );
+        assert_ne!(both, tiny_text());
+        let error = Pack::parse(&both, PathBuf::new()).unwrap_err();
+        assert!(
+            error.contains("exactly one of junctions or sides"),
+            "{error}"
+        );
+        let start = both.find("        junctions: (").unwrap();
+        let end = start + both[start..].find("        ),\n").unwrap() + "        ),\n".len();
+        let sides = format!("{}{}", &both[..start], &both[end..]);
+        let pack = Pack::parse(&sides, PathBuf::new()).unwrap();
+        assert!(pack.walls.cell_sides());
+        assert_eq!(pack.walls.sides.as_ref().unwrap().inner_corner, None);
     }
 
     /// Sanity check for pack authors:
@@ -1822,7 +2689,7 @@ mod tests {
             junction_assets,
             BTreeSet::from(["wall_corner_small", "wall_half"])
         );
-        assert!(plain.iter().all(|p| p.role == Role::Junction));
+        assert!(plain.iter().all(|p| p.role == Role::Wall));
         assert_eq!(
             plain
                 .iter()
@@ -1861,7 +2728,7 @@ mod tests {
         // The overridden edge drops its arms, so its two vertices become ends.
         let assets: BTreeSet<_> = all
             .iter()
-            .filter(|p| p.role == Role::Junction)
+            .filter(|p| p.role == Role::Wall)
             .map(|p| p.asset.as_str())
             .collect();
         assert!(assets.contains("wall_endcap"), "{assets:?}");
@@ -1894,6 +2761,7 @@ mod tests {
         assert_eq!(defaults.tonemapping, Tonemap::TonyMcMapface);
         assert_eq!(defaults.exposure_ev100, 9.7);
         assert_eq!(defaults.bloom, None);
+        assert_eq!(defaults.environment, None);
         assert!(validate_lighting(&defaults).is_ok());
     }
 
@@ -1955,6 +2823,14 @@ mod tests {
             ("ambient: (brightness: -5.0)", "lighting.ambient.brightness"),
             ("exposure_ev100: inf", "lighting.exposure_ev100"),
             ("bloom: Some((intensity: -0.1))", "lighting.bloom.intensity"),
+            (
+                "environment: Some((ground: (2.0, 0.0, 0.0)))",
+                "lighting.environment.ground",
+            ),
+            (
+                "environment: Some((intensity: -1.0))",
+                "lighting.environment.intensity",
+            ),
         ] {
             let error = parse(section);
             assert!(error.contains(field), "{section}: {error}");

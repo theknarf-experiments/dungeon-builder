@@ -701,19 +701,54 @@ pub(crate) fn placements_with(
     cut: &BTreeSet<Edge>,
 ) -> Vec<Placement> {
     let mut objects = Vec::new();
-    let mut junctions: BTreeMap<Cell, u8> = BTreeMap::new();
     let edges: BTreeSet<Edge> = wall_edges(cells, regions, stairs)
         .into_iter()
         .filter(|edge| !cut.contains(edge))
         .collect();
-    for edge in edges.iter().filter(|edge| !overrides.contains_key(edge)) {
+    match (&pack.walls.junctions, &pack.walls.sides) {
+        (Some(junctions), _) => {
+            let plain = edges.iter().filter(|edge| !overrides.contains_key(edge));
+            junction_placements(junctions, plain, &mut objects);
+            objects.extend(
+                overrides
+                    .iter()
+                    .filter(|(edge, style)| {
+                        edges.contains(edge) && !pack.walls.styles[style.0 as usize].open
+                    })
+                    .map(|(edge, style)| {
+                        placement(
+                            &pack.walls.styles[style.0 as usize].asset,
+                            edge.center(),
+                            if edge.axis == 0 { 0 } else { 1 },
+                            Role::WallSection {
+                                edge: *edge,
+                                style: *style,
+                            },
+                        )
+                    }),
+            );
+        }
+        (None, Some(sides)) => side_placements(pack, sides, cells, &edges, overrides, &mut objects),
+        (None, None) => unreachable!("pack validation requires a wall layout"),
+    }
+    objects.extend(stairs.iter().map(|s| s.placement(pack)));
+    objects
+}
+
+/// Junction models on the vertices where plain wall edges meet.
+fn junction_placements<'a>(
+    j: &crate::pack::Junctions,
+    plain: impl Iterator<Item = &'a Edge>,
+    objects: &mut Vec<Placement>,
+) {
+    let mut junctions: BTreeMap<Cell, u8> = BTreeMap::new();
+    for edge in plain {
         let [a, b] = edge.ends();
         let (forward, backward) = if edge.axis == 0 { (1, 4) } else { (2, 8) };
         *junctions.entry(a).or_default() |= forward;
         *junctions.entry(b).or_default() |= backward;
     }
     // Bits are +X, +Z, -X, -Z. A positive Y quarter-turn maps +X to -Z.
-    let j = &pack.walls.junctions;
     for (vertex, mask) in junctions {
         let def = match mask.count_ones() {
             1 => &j.end,
@@ -729,29 +764,130 @@ pub(crate) fn placements_with(
             &def.asset,
             vertex_position(vertex),
             rotation,
-            Role::Junction,
+            Role::Wall,
         ));
     }
-    objects.extend(
-        overrides
-            .iter()
-            .filter(|(edge, style)| {
-                edges.contains(edge) && !pack.walls.styles[style.0 as usize].open
+}
+
+/// The cell a wall edge's cell-side models stand on, and the edge's side of
+/// it: the room cell beside the edge, or the one with the larger coordinate
+/// when the edge parts two rooms.
+pub(crate) fn edge_owner(cells: &BTreeSet<Cell>, edge: Edge) -> (Cell, u8) {
+    let [low, high] = edge.adjacent();
+    let (low_side, high_side) = if edge.axis == 0 { (2, 0) } else { (1, 3) };
+    if cells.contains(&high) || !cells.contains(&low) {
+        (high, high_side)
+    } else {
+        (low, low_side)
+    }
+}
+
+/// Placement rotation turning a cell-side model from the north side onto `side`.
+fn side_rotation(side: u8) -> u8 {
+    (4 - side % 4) % 4
+}
+
+/// Cell-side models along the wall edges. Where two of a cell's sides meet
+/// with one style that has an inner corner model, that corner replaces both;
+/// around a cell outside the room that two room cells wall off on adjacent
+/// sides with one style, an outer corner does. The rest get the style's own
+/// section (or the plain straight).
+fn side_placements(
+    pack: &Pack,
+    sides: &crate::pack::Sides,
+    cells: &BTreeSet<Cell>,
+    edges: &BTreeSet<Edge>,
+    overrides: &WallOverrides,
+    objects: &mut Vec<Placement>,
+) {
+    use crate::walls::WallStyle;
+    let style_of = |edge: &Edge| overrides.get(edge).copied().unwrap_or(WallStyle::PLAIN);
+    let corners = |style: WallStyle| {
+        if style == WallStyle::PLAIN {
+            (sides.inner_corner.as_ref(), sides.outer_corner.as_ref())
+        } else {
+            let def = &pack.walls.styles[style.0 as usize];
+            (def.inner_corner.as_ref(), def.outer_corner.as_ref())
+        }
+    };
+    let mut walled: BTreeMap<Cell, [Option<WallStyle>; 4]> = BTreeMap::new();
+    for edge in edges {
+        let style = style_of(edge);
+        if pack.walls.styles[style.0 as usize].open {
+            continue;
+        }
+        let (owner, side) = edge_owner(cells, *edge);
+        walled.entry(owner).or_default()[side as usize] = Some(style);
+    }
+    // Pair a cell's walled sides at its corners, taking each side once. Two
+    // sides pair when their styles name the same corner `model`, so styles of
+    // one family share their corners.
+    fn pair<'a>(
+        walled: &mut [Option<crate::walls::WallStyle>; 4],
+        model: impl Fn(crate::walls::WallStyle) -> Option<&'a String>,
+    ) -> Vec<(Corner, &'a String)> {
+        Corner::ALL
+            .into_iter()
+            .filter_map(|corner| {
+                let [a, b] = corner.sides().map(usize::from);
+                let asset = model(walled[a]?)?;
+                if model(walled[b]?) != Some(asset) {
+                    return None;
+                }
+                walled[a] = None;
+                walled[b] = None;
+                Some((corner, asset))
             })
-            .map(|(edge, style)| {
-                placement(
-                    &pack.walls.styles[style.0 as usize].asset,
-                    edge.center(),
-                    if edge.axis == 0 { 0 } else { 1 },
-                    Role::WallSection {
-                        edge: *edge,
-                        style: *style,
-                    },
-                )
-            }),
-    );
-    objects.extend(stairs.iter().map(|s| s.placement(pack)));
-    objects
+            .collect()
+    }
+    let corner_rotation = |corner: Corner| corner.turns_from(Corner::NW);
+    for (cell, walled) in walled.iter_mut() {
+        for (corner, asset) in pair(walled, |s| corners(s).0) {
+            objects.push(placement(
+                asset,
+                cell.center(),
+                corner_rotation(corner),
+                Role::Wall,
+            ));
+        }
+    }
+    let mut straights: BTreeMap<Edge, crate::walls::WallStyle> = walled
+        .iter()
+        .flat_map(|(cell, walled)| {
+            (0..4).filter_map(|side| Some((Edge::side(*cell, side), walled[side as usize]?)))
+        })
+        .collect();
+    let outside: BTreeSet<Cell> = straights
+        .keys()
+        .flat_map(|edge| edge.adjacent())
+        .filter(|cell| !cells.contains(cell))
+        .collect();
+    for cell in outside {
+        let mut walled = [0, 1, 2, 3].map(|side| straights.get(&Edge::side(cell, side)).copied());
+        for (corner, asset) in pair(&mut walled, |s| corners(s).1) {
+            for edge in corner.edges(cell) {
+                straights.remove(&edge);
+            }
+            objects.push(placement(
+                asset,
+                cell.center(),
+                corner_rotation(corner),
+                Role::Wall,
+            ));
+        }
+    }
+    for (edge, style) in straights {
+        let (owner, side) = edge_owner(cells, edge);
+        let (asset, role) = if style == WallStyle::PLAIN {
+            (&sides.straight, Role::Wall)
+        } else {
+            (
+                &pack.walls.styles[style.0 as usize].asset,
+                Role::WallSection { edge, style },
+            )
+        };
+        objects.push(placement(asset, owner.center(), side_rotation(side), role));
+    }
 }
 
 fn rotate_mask(mask: u8, rotation: u8) -> u8 {
@@ -1488,5 +1624,199 @@ mod tests {
         assert_eq!(rectangle(a, b), rectangle(b, a));
         assert!(rectangle(a, Cell([1000, 3, 1000])).is_none());
         assert!(rectangle(a, Cell([1, 4, 2])).is_none());
+    }
+
+    fn scifi() -> crate::pack::Pack {
+        crate::pack::Pack::load(&crate::project_root().join("packs/scifi.ron")).unwrap()
+    }
+
+    /// Cell-side wall placements as (asset, cell, rotation), sorted.
+    fn sides(
+        pack: &crate::pack::Pack,
+        cells: &BTreeSet<Cell>,
+        overrides: &WallOverrides,
+    ) -> Vec<(String, Cell, u8)> {
+        let mut out: Vec<_> = placements_with(
+            pack,
+            cells,
+            overrides,
+            &BTreeSet::new(),
+            &vec![],
+            &BTreeSet::new(),
+        )
+        .into_iter()
+        .map(|p| {
+            (
+                p.asset,
+                Cell::from_point(Vec3::from_array(p.position), p.position[1] as i32),
+                p.rotation as u8,
+            )
+        })
+        .collect();
+        out.sort();
+        out
+    }
+
+    fn cells(rects: &[(Cell, Cell)]) -> BTreeSet<Cell> {
+        rects
+            .iter()
+            .flat_map(|(a, b)| rectangle(*a, *b).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn side_walls_put_inner_corners_on_a_rectangle_and_straights_between() {
+        let pack = scifi();
+        let rooms = cells(&[(Cell([0, 0, 0]), Cell([2, 0, 1]))]);
+        let walls = sides(&pack, &rooms, &WallOverrides::new());
+        let corners: Vec<_> = walls
+            .iter()
+            .filter(|(a, ..)| a == "wall_inner_corner")
+            .map(|(_, c, r)| (*c, *r))
+            .collect();
+        // Each corner cell turns the north-west piece onto its own corner.
+        assert_eq!(
+            corners,
+            [
+                (Cell([0, 0, 0]), 0),
+                (Cell([0, 0, 1]), 1),
+                (Cell([2, 0, 0]), 3),
+                (Cell([2, 0, 1]), 2),
+            ]
+        );
+        let straights: Vec<_> = walls
+            .iter()
+            .filter(|(a, ..)| a == "wall")
+            .map(|(_, c, r)| (*c, *r))
+            .collect();
+        // The middle column's north and south sides.
+        assert_eq!(straights, [(Cell([1, 0, 0]), 0), (Cell([1, 0, 1]), 2)]);
+        assert!(!walls.iter().any(|(a, ..)| a == "wall_outer_corner"));
+    }
+
+    #[test]
+    fn side_walls_wrap_a_protruding_corner_from_the_cell_outside() {
+        let pack = scifi();
+        // A two-cell-wide L: the cell at (2, 2) is outside the room, walled
+        // on its north side by (2, 1) and on its west side by (1, 2).
+        let rooms = cells(&[
+            (Cell([0, 0, 0]), Cell([3, 0, 1])),
+            (Cell([0, 0, 2]), Cell([1, 0, 3])),
+        ]);
+        let walls = sides(&pack, &rooms, &WallOverrides::new());
+        let outer: Vec<_> = walls
+            .iter()
+            .filter(|(a, ..)| a == "wall_outer_corner")
+            .map(|(_, c, r)| (*c, *r))
+            .collect();
+        assert_eq!(outer, [(Cell([2, 0, 2]), 0)]);
+        let straights: Vec<_> = walls
+            .iter()
+            .filter(|(a, ..)| a == "wall")
+            .map(|(_, c, _)| *c)
+            .collect();
+        assert!(!straights.contains(&Cell([2, 0, 1])), "{walls:?}");
+        assert!(!straights.contains(&Cell([1, 0, 2])), "{walls:?}");
+        let inner = walls
+            .iter()
+            .filter(|(a, ..)| a == "wall_inner_corner")
+            .count();
+        assert_eq!(inner, 5);
+    }
+
+    #[test]
+    fn a_one_cell_arm_keeps_its_convex_corner_over_an_outer_corner() {
+        let pack = scifi();
+        // A one-cell-wide L: (0, 1)'s east side ends at the room's convex
+        // corner and at its protruding one; the convex corner takes it.
+        let rooms = cells(&[
+            (Cell([0, 0, 0]), Cell([1, 0, 0])),
+            (Cell([0, 0, 1]), Cell([0, 0, 1])),
+        ]);
+        let walls = sides(&pack, &rooms, &WallOverrides::new());
+        assert!(!walls.iter().any(|(a, ..)| a == "wall_outer_corner"));
+        assert!(walls.contains(&("wall_inner_corner".into(), Cell([0, 0, 1]), 2)));
+        assert!(walls.contains(&("wall".into(), Cell([1, 0, 0]), 2)));
+    }
+
+    #[test]
+    fn side_wall_styles_stand_on_the_room_cell_facing_in() {
+        let pack = scifi();
+        let rooms = cells(&[(Cell([0, 0, 0]), Cell([2, 0, 0]))]);
+        let door = crate::walls::WallStyle(
+            pack.walls
+                .styles
+                .iter()
+                .position(|s| s.id == "Door")
+                .unwrap() as u16,
+        );
+        // The south side of the middle cell, and the east end.
+        let south = Edge::side(Cell([1, 0, 0]), 2);
+        let east = Edge::side(Cell([2, 0, 0]), 1);
+        let overrides = WallOverrides::from([(south, door), (east, door)]);
+        let walls = sides(&pack, &rooms, &overrides);
+        let doors: Vec<_> = walls
+            .iter()
+            .filter(|(a, ..)| a == "door")
+            .map(|(_, c, r)| (*c, *r))
+            .collect();
+        assert_eq!(doors, [(Cell([1, 0, 0]), 2), (Cell([2, 0, 0]), 3)]);
+        // Without its east side the east cell's north and south sides cannot
+        // pair into corners, so they are straights.
+        assert!(walls.contains(&("wall".into(), Cell([2, 0, 0]), 0)));
+        assert!(walls.contains(&("wall".into(), Cell([2, 0, 0]), 2)));
+        assert!(!walls.contains(&("wall_inner_corner".into(), Cell([2, 0, 0]), 3)));
+    }
+
+    #[test]
+    fn an_edge_between_two_rooms_belongs_to_the_higher_cell() {
+        let rooms = cells(&[(Cell([0, 0, 0]), Cell([1, 0, 0]))]);
+        let edge = Edge::side(Cell([0, 0, 0]), 1);
+        assert_eq!(edge_owner(&rooms, edge), (Cell([1, 0, 0]), 3));
+        let only_low = cells(&[(Cell([0, 0, 0]), Cell([0, 0, 0]))]);
+        assert_eq!(edge_owner(&only_low, edge), (Cell([0, 0, 0]), 1));
+        let north = Edge::side(Cell([0, 0, 0]), 0);
+        assert_eq!(edge_owner(&only_low, north), (Cell([0, 0, 0]), 0));
+        assert_eq!(
+            edge_owner(&only_low, Edge::side(Cell([0, 0, 0]), 2)),
+            (Cell([0, 0, 0]), 2)
+        );
+    }
+
+    #[test]
+    fn side_wall_styles_pair_into_their_own_corners() {
+        let pack = scifi();
+        let style = |id: &str| {
+            crate::walls::WallStyle(
+                pack.walls.styles.iter().position(|s| s.id == id).unwrap() as u16
+            )
+        };
+        let rooms = cells(&[(Cell([0, 0, 0]), Cell([0, 0, 0]))]);
+        let [n, e, s, w] = [0, 1, 2, 3].map(|side| Edge::side(Cell([0, 0, 0]), side));
+        // Panel and PanelWindow share a corner model; the plain wall does not.
+        let overrides = WallOverrides::from([
+            (n, style("Panel")),
+            (e, style("PanelWindow")),
+            (s, style("Panel")),
+        ]);
+        let walls = sides(&pack, &rooms, &overrides);
+        assert!(
+            walls.contains(&("panel_inner_corner".into(), Cell([0, 0, 0]), 3)),
+            "{walls:?}"
+        );
+        assert!(
+            walls.contains(&("wall_astra".into(), Cell([0, 0, 0]), 2)),
+            "{walls:?}"
+        );
+        assert!(
+            walls.contains(&("wall".into(), Cell([0, 0, 0]), 1)),
+            "{walls:?}"
+        );
+        assert!(!walls.iter().any(|(a, ..)| a == "wall_inner_corner"));
+        // Every side of one family: two corners and nothing else.
+        let all = WallOverrides::from([n, e, s, w].map(|edge| (edge, style("PaddedPanel"))));
+        let walls = sides(&pack, &rooms, &all);
+        assert_eq!(walls.len(), 2, "{walls:?}");
+        assert!(walls.iter().all(|(a, ..)| a == "padded_panel_inner_corner"));
     }
 }

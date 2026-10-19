@@ -84,6 +84,13 @@ enum Command {
         #[command(flatten)]
         rect: Rect,
     },
+    /// Give room cells a ceiling style, or none (see `dungeon-cli catalog`; the bundled KayKit pack has none)
+    Ceiling {
+        /// Ceiling style name or index, or none
+        style: String,
+        #[command(flatten)]
+        rect: Rect,
+    },
     /// Cut a diagonal corner off a room cell (ne/se/sw/nw/none; omit to cycle)
     Corner {
         /// Cell x
@@ -128,6 +135,16 @@ enum Command {
     },
     /// Show every floor instead of only the current one and below, like the H key
     ShowAll {
+        /// on or off; omit to toggle
+        state: Option<OnOff>,
+    },
+    /// Use one of the pack's lighting presets for this level (see `dungeon-cli catalog`), or default
+    Lighting {
+        /// Preset name, or default for the pack's own lighting
+        preset: String,
+    },
+    /// Show ceilings in the orbit camera too, like the V key (the free camera and playtest always show them)
+    ShowCeilings {
         /// on or off; omit to toggle
         state: Option<OnOff>,
     },
@@ -285,11 +302,21 @@ enum PropCmd {
         kind: String,
         x: f32,
         z: f32,
-        #[arg(long, default_value_t = 0)]
-        rotation: i32,
+        /// Quarter turns about Y; fractions turn freely (0.5 is 45 degrees)
+        #[arg(long, default_value_t = 0., allow_negative_numbers = true)]
+        rotation: f32,
+        /// Rotation in degrees instead of quarter turns
+        #[arg(long, conflicts_with = "rotation", allow_negative_numbers = true)]
+        degrees: Option<f32>,
+        /// Uniform scale relative to the model (default 1)
+        #[arg(long)]
+        scale: Option<f32>,
         /// Stand on top of the prop with this index instead of on the floor
         #[arg(long)]
         on: Option<usize>,
+        /// Place freely: may run into walls and other props
+        #[arg(long)]
+        free: bool,
     },
     /// Hang a wall-mounted prop (banner, torch, shelf...) on the wall beside a cell
     Mount {
@@ -698,6 +725,11 @@ fn run(cli: Cli) -> Result<Value, Failure> {
             p["style"] = style_value(&style);
             client.call("editor.floor.paint", p)
         }
+        Command::Ceiling { style, rect } => {
+            let mut p = rect.params(height)?;
+            p["style"] = style_value(&style);
+            client.call("editor.ceiling.paint", p)
+        }
         Command::Corner { x, z, corner, left } => {
             let mut p = cell(x, z);
             if let Some(corner) = corner {
@@ -719,9 +751,16 @@ fn run(cli: Cli) -> Result<Value, Failure> {
                 x,
                 z,
                 rotation,
+                degrees,
+                scale,
                 on,
+                free,
             } => {
-                let mut p = json!({ "kind": style_value(&kind), "position": [x, z], "rotation": rotation, "on": on });
+                let mut p = json!({ "kind": style_value(&kind), "position": [x, z], "on": on, "scale": scale, "free": free.then_some(true) });
+                match degrees {
+                    Some(degrees) => p["rotation_degrees"] = json!(degrees),
+                    None => p["rotation"] = json!(rotation.rem_euclid(4.)),
+                }
                 with_height(&mut p, height);
                 client.call("editor.prop.place", p)
             }
@@ -797,6 +836,11 @@ fn run(cli: Cli) -> Result<Value, Failure> {
         },
         Command::ShowAll { state } => client.call(
             "editor.show_all",
+            json!({ "enabled": state.map(|s| matches!(s, OnOff::On)) }),
+        ),
+        Command::Lighting { preset } => client.call("editor.lighting", json!({ "preset": preset })),
+        Command::ShowCeilings { state } => client.call(
+            "editor.show_ceilings",
             json!({ "enabled": state.map(|s| matches!(s, OnOff::On)) }),
         ),
         Command::Select { target } => match target {

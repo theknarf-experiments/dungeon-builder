@@ -1,7 +1,7 @@
 //! Store floor intent per cell; generate native-sized models from room topology.
 use crate::{
     FloorSelection, Placement, Role, Snapshot,
-    pack::{self, FloorCorner, FloorRecipe, FloorStyleDef, Pack},
+    pack::{self, CeilingStyleDef, FloorCorner, FloorRecipe, FloorStyleDef, Pack},
     rooms::{self, Cell, Corner, Edge, Regions, Stair},
 };
 use bevy::prelude::*;
@@ -11,12 +11,24 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn styles() -> &'static [FloorStyleDef] {
     &pack::get().floors.styles
 }
-/// What a cell's floor differs in from the default: its style and, optionally,
-/// one diagonally cut corner.
+/// Ceiling styles of the installed pack, in editor order.
+pub fn ceiling_styles() -> &'static [CeilingStyleDef] {
+    &pack::get().ceilings.styles
+}
+/// What a cell's floor differs in from the default: its style, optionally one
+/// diagonally cut corner, and optionally a ceiling.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Patch {
     pub style: usize,
     pub corner: Option<Corner>,
+    /// Index into the pack's ceiling styles.
+    pub ceiling: Option<usize>,
+}
+impl Patch {
+    /// The default floor style without a corner or ceiling: nothing to store.
+    pub fn is_default(&self) -> bool {
+        self.style == 0 && self.corner.is_none() && self.ceiling.is_none()
+    }
 }
 /// Cells whose floor is not the default style without a corner.
 pub type Overrides = BTreeMap<Cell, Patch>;
@@ -37,30 +49,81 @@ pub fn paint(
     }
     let mut next = level.floors.clone();
     for cell in selection.cells().unwrap() {
-        let corner = corner_of(&next, cell);
-        if style == 0 && corner.is_none() {
-            next.remove(&cell);
-        } else {
-            next.insert(cell, Patch { style, corner });
-        }
+        let patch = Patch {
+            style,
+            ..next.get(&cell).copied().unwrap_or(DEFAULT)
+        };
+        set(&mut next, cell, patch);
     }
     // A corner the new style cannot have (an open cut needs a corner piece
     // that the style may lack) is dropped.
     prune(&mut next, &level.rooms, &level.stairs);
     Ok(next)
 }
-/// Drops patches off room floor or under stairs, corners that are no longer
-/// allowed, and patches left with nothing to say.
+/// The patch of an unpainted cell.
+pub const DEFAULT: Patch = Patch {
+    style: 0,
+    corner: None,
+    ceiling: None,
+};
+/// Stores `patch` for `cell`, or forgets the cell when the patch is the default.
+pub fn set(floors: &mut Overrides, cell: Cell, patch: Patch) {
+    if patch.is_default() {
+        floors.remove(&cell);
+    } else {
+        floors.insert(cell, patch);
+    }
+}
+/// Gives the room cells in the selection (stairs included) the ceiling style
+/// `ceiling`, or none.
+pub fn paint_ceiling(
+    level: &Snapshot,
+    selection: FloorSelection,
+    ceiling: Option<usize>,
+) -> Result<Overrides, &'static str> {
+    if ceiling_styles().is_empty() {
+        return Err("This asset pack has no ceilings");
+    }
+    let cells: Vec<_> = selection
+        .cells()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| level.rooms.contains(c))
+        .collect();
+    if ceiling.is_some_and(|c| c >= ceiling_styles().len()) || cells.is_empty() {
+        return Err("Select room cells");
+    }
+    let mut next = level.floors.clone();
+    for cell in cells {
+        let patch = Patch {
+            ceiling,
+            ..next.get(&cell).copied().unwrap_or(DEFAULT)
+        };
+        set(&mut next, cell, patch);
+    }
+    Ok(next)
+}
+/// Drops patches off room floor, floor styles and corners under stairs (their
+/// ceilings stay), corners that are no longer allowed, ceilings the pack
+/// lacks, and patches left with nothing to say.
 pub fn prune(floors: &mut Overrides, cells: &BTreeSet<Cell>, stairs: &BTreeSet<Stair>) {
-    floors.retain(|c, _| cells.contains(c) && !stairs.iter().any(|s| s.replaces_floor(*c)));
+    floors.retain(|c, _| cells.contains(c));
     for (cell, patch) in floors.iter_mut() {
+        // A stair replaces the floor but may still have a ceiling over it.
+        if stairs.iter().any(|s| s.replaces_floor(*cell)) {
+            patch.style = 0;
+            patch.corner = None;
+        }
         if let Some(corner) = patch.corner
             && corner_allowed_in(cells, stairs, *cell, corner, patch.style).is_err()
         {
             patch.corner = None;
         }
+        if patch.ceiling.is_some_and(|c| c >= ceiling_styles().len()) {
+            patch.ceiling = None;
+        }
     }
-    floors.retain(|_, p| p.style != 0 || p.corner.is_some());
+    floors.retain(|_, p| !p.is_default());
 }
 /// The corner piece of floor style `style` in the installed pack, if it has one.
 pub fn corner_def(style: usize) -> Option<&'static FloorCorner> {
@@ -335,6 +398,31 @@ pub(crate) fn placements_with(pack: &Pack, level: &Snapshot) -> Vec<Placement> {
                     }
                 }
             }
+        }
+    }
+    // Ceilings, one storey up, where the storey above has no floor of its own
+    // and no stairwell rises through it.
+    let step = pack.grid.floor_step;
+    for (cell, patch) in &level.floors {
+        let Some(def) = patch.ceiling.and_then(|c| pack.ceilings.styles.get(c)) else {
+            continue;
+        };
+        let Cell([x, y, z]) = *cell;
+        let above = Cell([x, y + step, z]);
+        let floored = level.rooms.contains(&above)
+            && !matches!(
+                pack.floors.styles[kind(&level.floors, above)].recipe,
+                FloorRecipe::Open
+            );
+        if !floored && !openings.contains(&above) {
+            out.push(Placement {
+                asset: def.asset.clone(),
+                position: (cell.center() + Vec3::Y * step as f32).to_array(),
+                rotation: 0.,
+                scale: 1.,
+                role: Role::Ceiling,
+                floor: cell.0[1] as f32,
+            });
         }
     }
     out
@@ -781,7 +869,8 @@ mod tests {
             e.floors.get(&outer),
             Some(&Patch {
                 style: 0,
-                corner: Some(Corner::NE)
+                corner: Some(Corner::NE),
+                ceiling: None,
             })
         );
         assert_eq!(e.wall_edges().len(), walls.len() - 2);
@@ -914,6 +1003,7 @@ mod tests {
             Patch {
                 style: 0,
                 corner: Some(Corner::NW),
+                ceiling: None,
             },
         );
         assert!(open_edges_with(&tiny, &e.floors).is_empty());
@@ -929,6 +1019,7 @@ mod tests {
             Patch {
                 style: 0,
                 corner: Some(Corner::NE),
+                ceiling: None,
             },
         );
         // The NE vertex is at (2, -2); the hypotenuse runs from (0, -2) to (2, 0).
@@ -988,5 +1079,80 @@ mod tests {
                 .iter()
                 .all(|p| p.asset == "fixture_floor" && p.rotation == 0.)
         );
+    }
+
+    #[test]
+    fn ceilings_hang_one_storey_up_except_under_a_floor() {
+        let pack = crate::pack::Pack::load(&crate::project_root().join("packs/scifi.ron")).unwrap();
+        assert!(!pack.ceilings.styles.is_empty());
+        let step = pack.grid.floor_step;
+        let ceiling = Patch {
+            ceiling: Some(0),
+            ..DEFAULT
+        };
+        let (a, b) = (Cell([0, 0, 0]), Cell([1, 0, 0]));
+        let level = Snapshot {
+            spawn: None,
+            // The cell above `b` is a room, whose own floor is `b`'s ceiling.
+            rooms: BTreeSet::from([a, b, Cell([1, step, 0])]),
+            regions: vec![],
+            walls: Default::default(),
+            stairs: BTreeSet::new(),
+            floors: Overrides::from([(a, ceiling), (b, ceiling)]),
+            props: vec![],
+        };
+        let ceilings: Vec<_> = placements_with(&pack, &level)
+            .into_iter()
+            .filter(|p| p.role == Role::Ceiling)
+            .collect();
+        assert_eq!(ceilings.len(), 1);
+        assert_eq!(ceilings[0].asset, pack.ceilings.styles[0].asset);
+        assert_eq!(ceilings[0].position, [0., step as f32, 0.]);
+        // It belongs to the storey below, for floor visibility.
+        assert_eq!(ceilings[0].floor, 0.);
+    }
+
+    #[test]
+    fn ceilings_are_stored_beside_floor_styles() {
+        let mut floors = Overrides::new();
+        let cell = Cell([0, 0, 0]);
+        set(
+            &mut floors,
+            cell,
+            Patch {
+                ceiling: Some(1),
+                ..DEFAULT
+            },
+        );
+        assert_eq!(floors[&cell].ceiling, Some(1));
+        set(&mut floors, cell, DEFAULT);
+        assert!(floors.is_empty());
+        // The bundled pack has no ceilings, so painting one is refused and
+        // pruning drops any that a level names.
+        let level = Snapshot {
+            spawn: None,
+            rooms: BTreeSet::from([cell]),
+            regions: vec![],
+            walls: Default::default(),
+            stairs: BTreeSet::new(),
+            floors: Overrides::new(),
+            props: vec![],
+        };
+        let selection = crate::FloorSelection {
+            start: cell,
+            end: cell,
+        };
+        assert!(paint_ceiling(&level, selection, Some(0)).is_err());
+        let mut floors = Overrides::from([(
+            cell,
+            Patch {
+                style: 1,
+                corner: None,
+                ceiling: Some(0),
+            },
+        )]);
+        prune(&mut floors, &level.rooms, &level.stairs);
+        assert_eq!(floors[&cell].ceiling, None);
+        assert_eq!(floors[&cell].style, 1);
     }
 }

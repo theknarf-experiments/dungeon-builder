@@ -82,16 +82,20 @@ impl CollisionWorld {
                 continue;
             }
             if !cache.contains_key(&placement.asset) {
-                cache.insert(
-                    placement.asset.clone(),
-                    read_model(pack, &pack.model_file(&placement.asset))?,
-                );
+                let mut parts = vec![];
+                for asset_part in pack.parts(&placement.asset) {
+                    for mut part in read_model(pack, &pack.model_file(asset_part.model))? {
+                        part.transform = asset_part.transform * part.transform;
+                        parts.push(part);
+                    }
+                }
+                cache.insert(placement.asset.clone(), parts);
             }
             let root = placement_transform(&placement);
             let door_open = door_edge(&placement).is_some_and(|e| open_doors.contains(&e));
             for part in &cache[&placement.asset] {
                 let local = if part.door_leaf && door_open {
-                    part.transform * Mat4::from_rotation_y(pack.door_open_angle())
+                    part.transform * pack.door_open()
                 } else {
                     part.transform
                 };
@@ -526,6 +530,7 @@ mod tests {
             crate::floors::Patch {
                 style: 0,
                 corner: Some(rooms::Corner::NE),
+                ceiling: None,
             },
         );
         let vertex = rooms::Corner::NE.vertex(cell);
@@ -541,6 +546,7 @@ mod tests {
             crate::floors::Patch {
                 style: 1,
                 corner: Some(rooms::Corner::NE),
+                ceiling: None,
             },
         );
         let scene = CollisionWorld::from_level(&level, &BTreeSet::new()).unwrap();
@@ -552,6 +558,7 @@ mod tests {
                 crate::floors::Patch {
                     style,
                     corner: Some(rooms::Corner::NE),
+                    ceiling: None,
                 },
             );
             CollisionWorld::from_level(&level, &BTreeSet::new()).unwrap();
@@ -589,6 +596,7 @@ mod tests {
         level.walls.insert(scaffold, walls::style("DoorScaffold"));
         level.walls.insert(window, walls::style("WindowOpen"));
         level.props.push(crate::props::Prop {
+            free: false,
             scale: 1.,
             kind: 0,
             position: [0., 0., 0.],
@@ -605,11 +613,11 @@ mod tests {
         };
         assert_eq!(door_edge(section(window)), None);
         for p in &placements {
-            if matches!(p.role, Role::Junction | Role::Prop(_) | Role::Floor) {
+            if matches!(p.role, Role::Wall | Role::Prop(_) | Role::Floor) {
                 assert_eq!(door_edge(p), None, "{p:?}");
             }
         }
         assert!(placements.iter().any(|p| p.role == Role::Prop(0)));
-        assert!(placements.iter().any(|p| p.role == Role::Junction));
+        assert!(placements.iter().any(|p| p.role == Role::Wall));
     }
 }

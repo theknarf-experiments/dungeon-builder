@@ -94,6 +94,19 @@ keeps the floor, walls and collision, and fits any dirt tile. Painting a tile
 keeps its corner when the new style allows it there; otherwise the corner is
 removed.
 
+## Ceilings
+
+With a pack that defines ceiling styles (the sci-fi pack does; the bundled
+KayKit pack does not), select room cells and choose **Ceiling [I]** in the
+floor inspector, or press **I** (**Shift+I** goes backwards), to cycle them
+through no ceiling and each style. A ceiling hangs one storey above its cell,
+except where the storey above has a floor of its own (which already closes the
+room) or a stairwell rises through it. Ceilings show in playtest and in the
+free camera, where you look at a room from inside; in the orbit camera they
+would hide the level, so they stay hidden until **V** shows them. Props whose
+pack entry `hang`s (ceiling lights, trusses) hang just under the ceiling of the
+storey they are placed on.
+
 ## Remote control and headless mode
 
 The game serves the [Bevy Remote Protocol](https://docs.rs/bevy_remote) (JSON-RPC
@@ -155,13 +168,22 @@ refactor every open door reported `Door`; any entry in `open_doors` is an open
 door, whatever its style.
 
 **F** toggles a free camera (WASD fly, Q/E down and up, arrows or right-drag to
-look); remotely, `dungeon-cli view set --position 10 6 20 --look-at 6 1 4` places
+look), which shows every storey and the ceilings; remotely, `dungeon-cli view set --position 10 6 20 --look-at 6 1 4` places
 it anywhere for a screenshot and `view set --orbit` returns to the orbit camera.
 
 `levels/` holds remakes of the asset pack's sample scenes built this way;
 `levels/kaykit_sample2.sh` is the script that builds one from an empty level
 (`dungeon-cli level import levels/kaykit_sample2.json`, then press **H** to show
-the balcony floor). `dungeon-cli screenshot shot.png --clean` captures without
+the balcony floor). `levels/scifi_sample1.*` is a lab built with the sci-fi
+pack, and `levels/scifi_preview2.*` recreates the sci-fi kit's
+`scifi_pack/Preview_2.png` (run the editor with `--size 1920x1080 --pack
+packs/scifi.ron`, then the script, to compare at the same size). Levels save their lighting preset, ceilings and every prop's free
+rotation and scale. `dungeon-cli lighting Interior` switches a level to one of
+the pack's lighting presets, `dungeon-cli ceiling Plates 0 0 3 2` paints
+ceilings, and `dungeon-cli prop place KIND X Z --degrees 30 --scale 1.5` places
+a turned and scaled prop. `--free` places a prop as set dressing that may run
+into walls and other props (only its middle must be over room floor); levels
+save it as `"free": true`. `dungeon-cli screenshot shot.png --clean` captures without
 the grid and help text.
 
 Edits made remotely are undoable with **Ctrl/Cmd+Z** like any other, and
@@ -196,23 +218,54 @@ comments document every field. Load another pack without rebuilding:
 ```sh
 cargo run -- --pack path/to/pack.ron      # highest priority
 DUNGEON_PACK=path/to/pack.ron cargo run   # used when --pack is absent
+cargo run -- --pack packs/scifi.ron       # Quaternius Modular SciFi MegaKit
 cargo run -p game -- --pack crates/game/src/testdata/tiny_pack.ron --headless   # test fixture
 ```
 
 A bad manifest stops the game at startup with an error naming the file and the
-field. Paths in the manifest are relative to the manifest file.
+field. Paths in the manifest are relative to the manifest file, so a manifest
+can live outside its pack: `packs/scifi.ron` describes the untouched
+`scifi_pack/` download.
+
+The two packs are built quite differently, and the manifest covers both:
+
+| | KayKit (`dungeon_pack/pack.ron`) | SciFi MegaKit (`packs/scifi.ron`) |
+| --- | --- | --- |
+| Model files | one flat folder | category folders (`Walls/`, `Props/`, ...) |
+| Textures | beside the models | a separate `Textures/` folder (`models.textures`) |
+| Plain walls | edge-centred sections joined by vertex `junctions` | per-cell `sides` with inner and outer L corners |
+| Storey | 4 units, one wall model | 5 units, a wall plus its top trim (a `kit` entry) |
+| Doors | a swinging leaf in the wall model | a frame and two sliding leaves (`doors.slide`) |
+| Stairs | one model per style | the kit's 3-unit stairs stretched to 5 (`kit` `scale`) |
 
 ### Manifest fields
 
 - `name`: shown in logs and errors.
-- `models`: `dir` holding the models, the file `extension` (default `gltf`) and
-  the glTF `scene` index to spawn (default 0). A model named `wall` is
-  `<dir>/wall.<extension>`.
+- `models`: `dir` holding the models (searched recursively), the file
+  `extension` (default `gltf`), the glTF `scene` index to spawn (default 0) and
+  optional `textures` directories. A model is named by its file stem (`wall` is
+  `wall.<extension>` anywhere below `dir`); when two files share a stem, name it
+  by its path below `dir` without the extension (`Walls/wall`). A file a model
+  references that is missing beside it (a texture) is looked up by file name in
+  the `textures` directories.
+- `kit`: optional named models assembled from model files, as a map from name to
+  parts. Each part is `(model: "file", scale: (x, y, z), rotation: (x, y, z),
+  pivot: (x, y, z), turns: n, offset: (x, y, z))`, applied in that order
+  (`rotation` is degrees about X, then Y, then Z, turning about `pivot` in the
+  model's space, to lay a model on its side or tilt a wall into a sloping
+  ceiling; `turns` are quarter turns about Y, each mapping +X to -Z); every
+  field but `model` is optional. Anywhere the manifest
+  names a model (wall, stair, floor and prop models) it may name a kit entry,
+  which places all its parts together. Use it to stack a wall and its top trim,
+  put door leaves in a frame, re-centre or turn a model authored elsewhere, or
+  stretch a stair to the storey height. Parts name model files, not other kit
+  entries.
 - `grid`: `tile` is the width of one floor cell, `floor_step` the height between
   storeys, and `floor_surface` the height of the walkable floor top above a
   cell's y (props rest on it).
 - `walls`: section `height`, the mouse-pick, prop-clearance and highlight depths,
-  the `junctions` table and the wall `styles`.
+  the plain wall layout (exactly one of `junctions` or `sides`, below) and the
+  wall `styles`.
 - `stairs`: the `under_floor` model laid beneath every cell a stair covers, and
   the stair `styles` in editor order (the first is the default). Each style has
   an `id`, a `label` and its model `asset`, whose high end is at local Z=0 and
@@ -240,9 +293,11 @@ field. Paths in the manifest are relative to the manifest file.
   `pick_half_height` (half the model's height) is required. The older one-stair
   form (`asset`, `ascent_offset`, `pick_half_height` and `ramp` directly in
   `stairs`) is still accepted as a single style with the id `Stairs`.
-- `doors`: `leaf_suffix` (nodes whose name ends with it swing open),
-  `open_quarter_turns` (-3..=3; negative is clockwise from above) and the player
-  `clearance` that keeps a door from closing on someone.
+- `doors`: `leaf_suffix` (nodes whose name ends with it are door leaves),
+  `open_quarter_turns` (-3..=3, default 0; negative is clockwise from above) and
+  `slide` (an `(x, y, z)` offset in the leaf's own space, default none) for how
+  an open leaf moves, and the player `clearance` that keeps a door from closing
+  on someone.
 - `floors.styles`: floor materials, each with a `label`, `safe_spawn`, a recipe
   and an optional `corner`:
   - `asset`: the quarter-cell (`tile / 2` square) piece for a cut corner.
@@ -257,6 +312,27 @@ field. Paths in the manifest are relative to the manifest file.
 
   A style without `corner` cannot have corners.
 - `props`: free-positioned props in gallery order.
+- `ceilings`: optional `styles`, each a `label` and the `asset` placed one
+  storey above a room cell (a floor tile works, seen from below, when its
+  material is double-sided).
+- `materials`: optional changes to the models' glTF materials, by material
+  name, for looks the model files do not carry: `base_color` (linear RGBA
+  multiplier), `base_color_texture` (swap a colour variant of the texture),
+  `alpha` (`Opaque`, `Blend` or `Mask(cutoff)`), `metallic`, `roughness`,
+  `emissive` (linear RGB, above 1 glows), `emissive_texture`, `reflectance`
+  (non-metal specular, 0 for a truly matte surface), `unlit`,
+  `normal_map_texture`, `orm_texture` (packed occlusion, roughness and
+  metallic, as glTF uses), `uv_scale` (repeat the textures this many times
+  along U and V) and `hidden` (drop every mesh using the material). Textures
+  are named by file name, beside the models or in `models.textures`. A kit part can
+  carry its own `materials` map, which applies to that part only, so the same
+  model can look different in another kit entry. The free sci-fi kit has no
+  padded surface, only the padded texture, so its sloped ceilings are window
+  walls with everything but the pane hidden and the pane given the padded
+  colour, normal and ORM maps.
+- `lighting_presets`: optional other looks a level can choose, by name, each a
+  complete `lighting` section (see below) with the same defaults. A level saves
+  its preset; "default" means `lighting`.
 - `lighting`: scene lighting and camera response. Every field is optional. A
   missing field takes the editor's plain look: background `(0.035, 0.045,
   0.065)`, white ambient at 400, a white shadow-casting sun of 8000 lux from
@@ -280,14 +356,40 @@ field. Paths in the manifest are relative to the manifest file.
     `threshold_softness`. Only pixels brighter than `threshold` (scene units
     after exposure; sunlit floor is about 1) glow, which keeps it to flames lit
     by their prop light. Bloom switches the camera to HDR rendering.
+  - `environment`: optional surroundings that every surface reflects and is lit
+    by, fading from `sky` through `horizon` to `ground` (linear RGB) at
+    `intensity` (cd/m²). Packs of metallic materials look black without it.
 
-Junction models stand on grid vertices where plain wall edges meet, chosen by arm
+#### Plain wall layouts
+
+`junctions` suits walls modelled centred on the grid lines (KayKit). Junction
+models stand on grid vertices where plain wall edges meet, chosen by arm
 count: `end`, `straight`, `corner`, `tee` and `cross`. `base_mask` lists the
 unrotated model's arms as bits: **+X = 1, +Z = 2, -X = 4, -Z = 8**. The editor
 rotates a junction by positive quarter turns about Y (each maps +X to -Z) until
 its mask matches the vertex. Validation requires one bit for `end`, `0b0101` or
 `0b1010` for `straight`, two adjacent bits for `corner`, three for `tee` and
-`0b1111` for `cross`.
+`0b1111` for `cross`. Wall styles are centred on their edge, modelled along X.
+
+`sides: (straight: ..., inner_corner: ..., outer_corner: ...)` suits walls
+modelled along one side of a cell (the SciFi MegaKit). Each wall edge belongs to
+the room cell beside it (the one with the larger coordinate when the edge parts
+two rooms), and its models stand on that cell: their origin is the cell centre
+at floor level, and unrotated they run along the cell's north (-Z) side and
+face +Z into the cell. Where two of a cell's walled sides meet, `inner_corner`
+(modelled along the north and west sides) replaces both straights. Where two
+room cells wall off two sides of a cell outside the room (a corner of the room
+that juts out), `outer_corner` stands on that outside cell, along its north and
+west sides, facing away from it. Corners are optional; without them each side
+gets a `straight`. Wall styles use the same frame as `straight`. Kit entries
+usually do the turning and re-centring (`turns: 3` and an offset in
+`packs/scifi.ron`).
+
+A wall style can name its own `inner_corner` and `outer_corner` (with `sides`
+only). Two walled sides of a cell pair into a corner when their styles name the
+same corner model, so a family of styles (panelled walls with and without
+windows, say) shares its corners, and a room painted in that family gets
+matching corners instead of the plain ones.
 
 ### Extending a pack
 
@@ -312,11 +414,16 @@ its mask matches the vertex. Validation requires one bit for `end`, `0b0101` or
   every node of the model whose name ends with the suffix about its own axis
   once the model loads, so one mesh can also serve as an open chest
   (`chest_open` in the bundled pack reuses `chest`).
+- **Ceiling prop**: add `hang: Some(0.0)` to a prop entry to hang it from the
+  ceiling: the model's top sits that far below the floor of the storey above.
+  It is placed over any room cell (not on top of other props) and other props
+  never stand on it.
 - **Light-emitting prop**: add `light: Some((color: (1.0, 0.6, 0.25), intensity:
   150000.0, range: 10.0, offset: (0.0, 0.45, 0.8)))` to a prop entry for a point
   light in the model's local space (linear RGB, lumens, world units). Put it
   just in front of or above the flame: the pack's flames are not emissive, so
-  they glow (and bloom) only where their own light hits them.
+  they glow (and bloom) only where their own light hits them. `shadows: true`
+  in the light makes it cast shadows, which is costly; keep it to a few.
 - **Lighting**: tweak `lighting` in pack.ron and restart the game; no rebuild is
   needed. `dungeon-cli view set --position ... --look-at ...` and `dungeon-cli
   screenshot --clean` make repeatable comparison shots.
@@ -354,8 +461,8 @@ reorder or remove entries, or existing levels will change meaning.
 
 - Cell y is stored in world units, so `grid.floor_step` must be a whole number.
 - Junction walls are vertex-centred, with arms spanning half an edge.
-- Wall sections span a full edge and are modelled along X; the editor turns
-  them for Z edges.
+- Wall sections span a full edge; the editor turns them for Z edges (and, with
+  `sides`, to face their room).
 - Stairs rise one `floor_step` and cover their style's `length` cells along the
   ascent; the opening in the floor above is one cell, over the base.
 - Corner pieces are `tile / 2` quarters, and a cell has at most one corner. An
@@ -374,7 +481,7 @@ DUNGEON_PACK=path/to/pack.ron cargo test -p game external_pack_check
 
 This loads the pack, checks that every referenced model exists, and compares
 the manifest's numbers with the model bounds: the stair under-floor against
-`tile` and `floor_surface`, the straight junction against `walls.height`, and
+`tile` and `floor_surface`, the plain straight wall against `walls.height`, and
 every stair style's model against its `run`, `width`, `pick_half_height` and
 `ramp`, and every floor corner piece against `tile / 2`. It also checks that every
 prop has a readable model. Without `DUNGEON_PACK`, the test does nothing.

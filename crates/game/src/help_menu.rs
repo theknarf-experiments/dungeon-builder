@@ -180,6 +180,7 @@ fn setup(mut commands: Commands) {
                 ("1-9 / H", "Switch floor / show all"),
                 ("C / Delete", "Create / remove selection"),
                 ("T / X", "Stair type / cut corner"),
+                ("I / V", "Ceiling type / show ceilings"),
                 ("Ctrl/Cmd+Z", "Undo"),
             ],
         ),

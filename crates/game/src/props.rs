@@ -1,8 +1,11 @@
 //! Pack props, shared by rendering, picking, validation and physics.
 //!
-//! A prop either stands on the floor, stands on top of another prop, or (when
-//! its pack entry has a `mount`) hangs on a wall section. `Prop::position` is
-//! the model origin in all three cases; the floor it belongs to is derived.
+//! A prop either stands on the floor, stands on top of another prop, (when its
+//! pack entry has a `mount`) hangs on a wall section, or (with `hang`) hangs
+//! from the ceiling. `Prop::position` is the model origin on a wall, and
+//! otherwise the point under the model's centre on the floor or prop it stands
+//! on, or for a ceiling prop on its storey's floor; the floor it belongs to is
+//! derived.
 use crate::pack::{Bounds, PropDef, WallMount};
 use crate::*;
 
@@ -26,12 +29,19 @@ pub struct Prop {
     pub rotation: f32,
     /// Positive uniform scale relative to the authored model.
     pub scale: f32,
+    /// Placed freely: allowed to run into walls and other props, as set
+    /// dressing such as a rack wedged across a corridor.
+    pub free: bool,
 }
 fn model_bounds(kind: usize) -> Option<Bounds> {
     crate::pack::get().prop_bounds(kind)
 }
 fn mount_of(kind: usize) -> Option<WallMount> {
     types().get(kind).and_then(|def| def.mount)
+}
+/// The gap below the ceiling of a prop kind that hangs from it.
+pub fn hang_of(kind: usize) -> Option<f32> {
+    types().get(kind).and_then(|def| def.hang)
 }
 fn quarter_turns(rotation: f32) -> Quat {
     Quat::from_rotation_y(rotation * std::f32::consts::FRAC_PI_2)
@@ -58,9 +68,13 @@ impl Prop {
         }
     }
     /// Gap between the stored y and the model's base: the pack's floor surface
-    /// on a storey floor, nothing when resting on another prop or a wall.
+    /// on a storey floor, nothing when resting on another prop or a wall, and
+    /// up to just under the ceiling for a hanging prop.
     fn lift(&self) -> f32 {
-        if self.mount().is_none() && on_floor(self.position[1]) {
+        if let Some(hang) = hang_of(self.kind) {
+            let height = model_bounds(self.kind).map_or(0., |(min, max)| max.y - min.y);
+            crate::pack::get().grid.floor_step as f32 - hang - height * self.scale
+        } else if self.mount().is_none() && on_floor(self.position[1]) {
             crate::pack::get().grid.floor_surface
         } else {
             0.
@@ -156,8 +170,12 @@ impl Prop {
         })
     }
 }
+/// Boxes closer than this along an axis only touch; it absorbs the rounding of
+/// scaled bounds, so a scaled prop can rest on another.
+const TOUCH: f32 = 1e-4;
 fn overlap(a: Bounds, b: Bounds) -> bool {
-    a.0.cmplt(b.1).all() && b.0.cmplt(a.1).all()
+    let touch = Vec3::splat(TOUCH);
+    (a.0 + touch).cmplt(b.1).all() && (b.0 + touch).cmplt(a.1).all()
 }
 fn support_cells(prop: &Prop) -> Vec<Cell> {
     let Some((min, max)) = prop.bounds() else {
@@ -184,7 +202,7 @@ pub fn blocks_spawn(props: &[Prop], cell: Cell) -> bool {
 /// The prop (other than `ignore`) whose top surface a prop centred at `point` rests on.
 fn support_prop(level: &Snapshot, point: Vec3, ignore: Option<usize>) -> Option<usize> {
     level.props.iter().enumerate().find_map(|(i, p)| {
-        if Some(i) == ignore {
+        if Some(i) == ignore || hang_of(p.kind).is_some() {
             return None;
         }
         let (_, max) = p.bounds()?;
@@ -197,7 +215,7 @@ pub fn support_at(level: &Snapshot, x: f32, z: f32, floor: f32) -> Option<f32> {
     level
         .props
         .iter()
-        .filter(|p| p.floor() == floor)
+        .filter(|p| p.floor() == floor && hang_of(p.kind).is_none())
         .filter(|p| p.contains_top(Vec3::new(x, 0., z)))
         .filter_map(|p| p.bounds())
         .map(|(_, max)| max.y)
@@ -264,11 +282,30 @@ pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<
     }
     let bounds = prop.bounds().ok_or("Prop model unavailable")?;
     let pack = crate::pack::get();
+    let hangs = hang_of(prop.kind).is_some();
     if let Some(mount) = prop.mount() {
         mounted_edge(level, prop, mount)?;
+    } else if hangs && !on_floor(prop.position[1]) {
+        return Err("Ceiling props hang over their storey's floor");
     } else if on_floor(prop.position[1]) {
-        let cells = support_cells(prop);
-        if cells.is_empty()
+        // A free prop only needs room floor under its middle.
+        let cells = if prop.free {
+            vec![Cell::from_point(
+                Vec3::from_array(prop.position),
+                prop.position[1] as i32,
+            )]
+        } else {
+            support_cells(prop)
+        };
+        if hangs {
+            if cells
+                .iter()
+                .any(|c| !c.in_bounds() || !level.rooms.contains(c))
+                || cells.is_empty()
+            {
+                return Err("Hang ceiling props over a room");
+            }
+        } else if cells.is_empty()
             || cells.iter().any(|c| {
                 !c.in_bounds() || !level.rooms.contains(c) || !floors::safe_spawn(&level.floors, *c)
             })
@@ -276,7 +313,10 @@ pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<
             return Err("Place on solid room floor");
         }
         // A cut corner has no floor in its missing triangle.
-        if floors::cut_overlaps(&level.floors, bounds.0, bounds.1, prop.position[1]) {
+        if !hangs
+            && !prop.free
+            && floors::cut_overlaps(&level.floors, bounds.0, bounds.1, prop.position[1])
+        {
             return Err("Place on solid room floor");
         }
         if cells
@@ -299,7 +339,7 @@ pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<
     if level.spawn.is_some_and(|c| spawn_overlap(prop, c)) {
         return Err("Keep the spawn point clear");
     }
-    if prop.mount().is_none() {
+    if prop.mount().is_none() && !prop.free {
         let edges = level.wall_edges();
         let (along, up, depth) = (
             pack.half_tile(),
@@ -322,11 +362,11 @@ pub fn validate(level: &Snapshot, prop: &Prop, ignore: Option<usize>) -> Result<
             return Err("Prop overlaps a wall");
         }
     }
-    if level
-        .props
-        .iter()
-        .enumerate()
-        .any(|(i, p)| Some(i) != ignore && p.bounds().is_some_and(|b| overlap(bounds, b)))
+    // Free props neither collide nor block others.
+    if !prop.free
+        && level.props.iter().enumerate().any(|(i, p)| {
+            Some(i) != ignore && !p.free && p.bounds().is_some_and(|b| overlap(bounds, b))
+        })
     {
         return Err("Prop overlaps another prop");
     }
@@ -347,6 +387,7 @@ pub fn mounted(kind: usize, edge: Edge, room: Cell, along: f32) -> Option<Prop> 
         3
     };
     let mut prop = Prop {
+        free: false,
         scale: 1.,
         kind,
         position: [0., 0., 0.],
@@ -381,6 +422,7 @@ pub fn under_cursor(
 ) -> Prop {
     let height = editor.height;
     let fallback = Prop {
+        free: false,
         scale: 1.,
         kind,
         position: [floor_point.x, height as f32, floor_point.z],
@@ -411,10 +453,15 @@ pub fn under_cursor(
             .unwrap_or(a);
         return mounted(kind, edge, room, along).unwrap_or(fallback);
     }
-    // Stacking: the nearest prop top the ray passes through, if any.
+    // Stacking: the nearest prop top the ray passes through, if any. Ceiling
+    // props never stack.
     let mut best: Option<(f32, Vec3)> = None;
-    if direction.y < -1e-6 {
-        for p in editor.props.iter().filter(|p| p.floor() == height as f32) {
+    if direction.y < -1e-6 && hang_of(kind).is_none() {
+        for p in editor
+            .props
+            .iter()
+            .filter(|p| p.floor() == height as f32 && hang_of(p.kind).is_none())
+        {
             let Some((_, max)) = p.bounds() else {
                 continue;
             };
@@ -430,6 +477,7 @@ pub fn under_cursor(
     }
     match best {
         Some((_, point)) => Prop {
+            free: false,
             kind,
             position: point.to_array(),
             rotation,
@@ -533,22 +581,33 @@ pub fn preview(
         && let Some(prop) = candidate
         && let Some(p) = prop.placement()
     {
-        commands.spawn((
-            Preview(prop.kind),
-            WorldAssetRoot(server.load(crate::pack::get().scene_path(&p.asset))),
-            Transform::from_translation(Vec3::from_array(p.position))
-                .with_rotation(Quat::from_rotation_y(
-                    p.rotation * std::f32::consts::FRAC_PI_2,
-                ))
-                .with_scale(Vec3::splat(p.scale)),
-            Visibility::Inherited,
-        ));
+        let preview = commands
+            .spawn((
+                Preview(prop.kind),
+                Transform::from_translation(Vec3::from_array(p.position))
+                    .with_rotation(Quat::from_rotation_y(
+                        p.rotation * std::f32::consts::FRAC_PI_2,
+                    ))
+                    .with_scale(Vec3::splat(p.scale)),
+                Visibility::Inherited,
+            ))
+            .id();
+        crate::insert_model(&mut commands.entity(preview), &server, &p.asset);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boxes_that_only_touch_within_rounding_do_not_overlap() {
+        let lower = (Vec3::ZERO, Vec3::new(1., 0.17024858, 1.));
+        let upper = (Vec3::new(0., 0.17024857, 0.), Vec3::ONE);
+        assert!(!overlap(lower, upper));
+        let deeper = (Vec3::new(0., 0.16, 0.), Vec3::ONE);
+        assert!(overlap(lower, deeper));
+    }
     fn editor() -> Editor {
         let mut e = Editor {
             spawn: None,
@@ -573,12 +632,42 @@ mod tests {
     }
     fn prop(kind: usize, x: f32, z: f32) -> Prop {
         Prop {
+            free: false,
             scale: 1.,
             kind,
             position: [x, 0., z],
             rotation: 0.,
         }
     }
+    #[test]
+    fn free_props_may_run_into_walls_and_other_props() {
+        let mut e = editor();
+        // The room ends at x = 6; a chest at 5.15 reaches into that wall.
+        let wedged = prop(kind("chest"), 5.15, 0.);
+        assert_eq!(
+            validate(&e.snapshot(), &wedged, None),
+            Err("Prop overlaps a wall")
+        );
+        let free = Prop {
+            free: true,
+            ..wedged.clone()
+        };
+        assert_eq!(validate(&e.snapshot(), &free, None), Ok(()));
+        assert!(e.place_prop(free, None));
+        // A normal prop may overlap it, and so may another free one.
+        let beside = prop(kind("barrel_small"), 4.5, 0.);
+        assert_eq!(validate(&e.snapshot(), &beside, None), Ok(()));
+        // Its middle must still be over room floor.
+        let outside = Prop {
+            free: true,
+            ..prop(kind("chest"), 6.4, 0.)
+        };
+        assert_eq!(
+            validate(&e.snapshot(), &outside, None),
+            Err("Place on solid room floor")
+        );
+    }
+
     #[test]
     fn free_placement_multiple_props_per_cell_move_rotate_remove_and_undo() {
         let mut e = editor();
@@ -593,6 +682,7 @@ mod tests {
         );
         let before = e.snapshot();
         let moved = Prop {
+            free: false,
             rotation: 1.,
             ..prop(kind("barrel_small"), 3.17, 0.29)
         };
@@ -749,6 +839,7 @@ mod tests {
         for kind in (0..types().len()).filter(|k| types()[*k].mount.is_none()) {
             for rotation in 0..4 {
                 let p = Prop {
+                    free: false,
                     rotation: rotation as f32,
                     ..prop(kind, 0.37, -0.29)
                 };
@@ -787,6 +878,7 @@ mod tests {
         for (bad, reason) in [
             (
                 Prop {
+                    free: false,
                     rotation: 1.,
                     ..prop.clone()
                 },
@@ -794,6 +886,7 @@ mod tests {
             ),
             (
                 Prop {
+                    free: false,
                     position: [0., 0., -5.5],
                     ..prop.clone()
                 },
@@ -801,6 +894,7 @@ mod tests {
             ),
             (
                 Prop {
+                    free: false,
                     position: [0., 1., -6.],
                     ..prop.clone()
                 },
@@ -808,6 +902,7 @@ mod tests {
             ),
             (
                 Prop {
+                    free: false,
                     rotation: 2.,
                     ..prop.clone()
                 },
@@ -840,6 +935,7 @@ mod tests {
         assert!(e.place_prop(table.clone(), None));
         let top = table.bounds().unwrap().1.y;
         let plate = Prop {
+            free: false,
             scale: 1.,
             kind: kind("plate"),
             position: [0.3, top, -0.2],
@@ -854,6 +950,7 @@ mod tests {
         assert_eq!(placement.floor, 0.);
         // Nothing supports a prop floating beside the table or hanging over its edge.
         let floating = Prop {
+            free: false,
             position: [3., top, 0.],
             ..plate.clone()
         };
@@ -953,6 +1050,7 @@ mod tests {
     fn scaled_free_rotation_keeps_bounds_rendering_and_support_aligned() {
         let mut e = editor();
         let p = Prop {
+            free: false,
             scale: 1.4,
             rotation: 37.5 / 90.,
             ..prop(kind("table_medium"), 0., 0.)
@@ -985,6 +1083,7 @@ mod tests {
             None
         );
         let item = Prop {
+            free: false,
             scale: 0.7,
             position: [0., max.y, 0.],
             ..prop(kind("candle"), 0., 0.)
@@ -1000,6 +1099,7 @@ mod tests {
             validate(
                 &e.snapshot(),
                 &Prop {
+                    free: false,
                     rotation: f32::NAN,
                     ..p
                 },

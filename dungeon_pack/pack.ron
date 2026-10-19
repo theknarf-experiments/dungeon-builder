@@ -4,8 +4,11 @@
 // find models, so a different pack can replace this directory without a rebuild.
 (
     name: "KayKit Dungeon Remastered",
-    // Models live in `<dir>/<asset>.<extension>`; `scene` picks the glTF scene to
-    // spawn (Bevy's `#Scene<n>` label).
+    // Models are `<asset>.<extension>` files anywhere below `dir`; `scene` picks
+    // the glTF scene to spawn (Bevy's `#Scene<n>` label). An optional
+    // `textures: ["dir", ...]` lists folders searched for textures a model
+    // expects beside it. An optional top-level `kit: { "name": [parts] }`
+    // assembles named models from several files (see packs/scifi.ron).
     models: (dir: "Assets/gltf", extension: "gltf", scene: 0),
     // `tile` is the world-space width of one floor cell. KayKit floor tiles are 4x4.
     // `floor_step` is the height between storeys in whole world units; levels sit
@@ -22,6 +25,8 @@
         pick_half_depth: 0.55,
         clearance_half_depth: 0.16,
         highlight_depth: 1.82,
+        // Plain walls are laid out by `junctions` (edge-centred sections) or
+        // `sides` (models along cell sides, see packs/scifi.ron).
         // Junction models stand on grid vertices, one per vertex where plain wall
         // edges meet. Each arm spans half an edge. `base_mask` lists the arms of
         // the unrotated model as bits: +X = 1, +Z = 2, -X = 4, -Z = 8. A
@@ -180,7 +185,8 @@
     ),
     // Door wall models contain a leaf node whose name ends with `leaf_suffix`;
     // it swings `open_quarter_turns` quarter turns about its own pivot (negative
-    // is clockwise seen from above). A door cannot close on a player standing
+    // is clockwise seen from above); an optional `slide: (x, y, z)` moves it in
+    // its own space instead or as well. A door cannot close on a player standing
     // within `clearance` of its centre.
     doors: (leaf_suffix: "_door", open_quarter_turns: -1, clearance: 0.85),
     // Floor styles a room cell can be painted with, in editor order. The first
@@ -381,7 +387,8 @@
     // the scene toward the light. Only the sun casts shadows; `fill` is an optional
     // second light. `tonemapping` names a Bevy tonemapper and `exposure_ev100` is
     // the camera exposure (higher is darker). `bloom` makes pixels brighter than
-    // `threshold` glow, which keeps it to torch and candle flames.
+    // `threshold` glow, which keeps it to torch and candle flames. An optional
+    // `environment` gradient map lights and is reflected by every surface.
     lighting: (
         background: (0.181, 0.165, 0.224),
         ambient: (color: (0.95, 0.95, 1.0), brightness: 450.0),

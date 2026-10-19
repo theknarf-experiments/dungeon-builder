@@ -135,6 +135,7 @@ pub(crate) fn busy_editor() -> Editor {
         let floor = if k == 9 { 4. } else { 0. };
         let y = floor + props::types()[k].mount.map_or(0., |m| m.height);
         e.props.push(props::Prop {
+            free: false,
             scale: 1.,
             kind: k,
             position: [0.5 + 2.5 * k as f32, y, 30.25],
@@ -143,6 +144,7 @@ pub(crate) fn busy_editor() -> Editor {
     }
     for r in 0..4u8 {
         e.props.push(props::Prop {
+            free: false,
             scale: 1.,
             kind: 0,
             position: [1.1 + 4. * r as f32, 0., 20.6],

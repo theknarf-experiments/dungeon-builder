@@ -29,6 +29,7 @@ pub(super) fn register(plugin: RemotePlugin) -> RemotePlugin {
         .with_method_main("editor.spawn.clear", spawn_clear)
         .with_method_main("editor.floor.paint", floor_paint)
         .with_method_main("editor.floor.corner", floor_corner)
+        .with_method_main("editor.ceiling.paint", ceiling_paint)
         .with_method_main("editor.wall.set", wall_set)
         .with_method_main("editor.prop.place", prop_place)
         .with_method_main("editor.prop.move", prop_move)
@@ -40,6 +41,8 @@ pub(super) fn register(plugin: RemotePlugin) -> RemotePlugin {
         .with_method_main("editor.undo", undo)
         .with_method_main("editor.height.set", height_set)
         .with_method_main("editor.show_all", show_all)
+        .with_method_main("editor.show_ceilings", show_ceilings)
+        .with_method_main("editor.lighting", lighting)
         .with_method_main("editor.overlays", overlays)
         .with_method_main("editor.select", select)
         .with_method_main("editor.level.import", level_import)
@@ -109,7 +112,7 @@ fn mount_json(mount: Option<crate::pack::WallMount>) -> Value {
 
 fn prop_json(index: Option<usize>, prop: &Prop) -> Value {
     let def = &props::types()[prop.kind];
-    json!({
+    let mut json = json!({
         "index": index,
         "kind": def.id,
         "label": def.label,
@@ -121,7 +124,22 @@ fn prop_json(index: Option<usize>, prop: &Prop) -> Value {
         "mount": mount_json(def.mount),
         "facing": def.mount.map(|_| prop.facing().to_array()),
         "bounds": prop.bounds().map(|(min, max)| json!({ "min": min.to_array(), "max": max.to_array() })),
-    })
+    });
+    if prop.free {
+        json["free"] = json!(true);
+    }
+    json
+}
+
+/// An optional boolean parameter.
+fn bool_param(p: &Value, key: &str) -> Result<Option<bool>, BrpError> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| invalid(format!("{key} must be a boolean"))),
+    }
 }
 
 /// The room cell a wall prop on `edge` faces: `hint` when it is a room beside the
@@ -183,7 +201,7 @@ fn prop_from_params(
             .bounds()
             .ok_or_else(|| rejected("Supporting prop model unavailable"))?;
         position[1] = max.y;
-    } else if mount.is_none() && flat {
+    } else if mount.is_none() && flat && props::hang_of(kind).is_none() {
         // A flat position over another prop stands on top of it, as the cursor does.
         if let Some(top) = props::support_at(&level, position[0], position[2], height as f32) {
             position[1] = top;
@@ -194,6 +212,7 @@ fn prop_from_params(
         ));
     }
     Ok(Prop {
+        free: bool_param(p, "free")?.unwrap_or_else(|| base.is_some_and(|b| b.free)),
         scale: f32_param(p, "scale")?.unwrap_or_else(|| base.map_or(1., |b| b.scale)),
         kind,
         position,
@@ -203,6 +222,12 @@ fn prop_from_params(
 
 fn selection_json(selection: FloorSelection) -> Value {
     json!({ "start": cell_json(selection.start), "end": cell_json(selection.end) })
+}
+
+/// `level` with the lighting preset it uses, which is saved with the level.
+fn with_lighting(mut level: Value, preset: &crate::lighting::Preset) -> Value {
+    level["lighting"] = json!(preset.0);
+    level
 }
 
 fn level_json(editor: &Editor) -> Value {
@@ -226,6 +251,9 @@ fn level_json(editor: &Editor) -> Value {
                 let mut entry = json!({ "cell": cell_json(*cell), "style": floors::styles()[patch.style].label });
                 if let Some(corner) = patch.corner {
                     entry["corner"] = json!(corner.name());
+                }
+                if let Some(ceiling) = patch.ceiling {
+                    entry["ceiling"] = json!(floors::ceiling_styles()[ceiling].label);
                 }
                 entry
             })
@@ -260,6 +288,7 @@ fn tool_json(tool: &RoomTool, editor: &Editor) -> Value {
         "dragging": tool.drag.map(|d| selection_json(d.selection)),
         "gallery_open": tool.props_open,
         "show_all": tool.show_all,
+        "show_ceilings": tool.show_ceilings,
         "wall_page": tool.wall_page,
     })
 }
@@ -597,6 +626,30 @@ fn floor_style_value(v: &Value) -> Result<usize, BrpError> {
         .ok_or_else(|| invalid(format!("Unknown floor style {name}; see editor.catalog")))
 }
 
+/// A ceiling style label or index, or `none` / null for no ceiling.
+fn ceiling_style_value(v: &Value) -> Result<Option<usize>, BrpError> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(i) = v.as_u64() {
+        return ((i as usize) < floors::ceiling_styles().len())
+            .then_some(Some(i as usize))
+            .ok_or_else(|| invalid("ceiling style index out of range"));
+    }
+    let name = v
+        .as_str()
+        .ok_or_else(|| invalid("ceiling must be a name, an index or none"))?;
+    let wanted = normalize(name);
+    if wanted == "none" {
+        return Ok(None);
+    }
+    floors::ceiling_styles()
+        .iter()
+        .position(|s| normalize(&s.label) == wanted)
+        .map(Some)
+        .ok_or_else(|| invalid(format!("Unknown ceiling style {name}; see editor.catalog")))
+}
+
 /// A corner name (`ne`, `se`, `sw`, `nw`, `none`) or index 0-3 (NE, SE, SW, NW).
 fn corner_value(v: &Value) -> Result<Option<Corner>, BrpError> {
     if let Some(i) = v.as_u64() {
@@ -652,6 +705,7 @@ fn prop_index(p: &Value, editor: &Editor) -> Result<usize, BrpError> {
 fn state(
     _: In<Option<Value>>,
     editor: Res<Editor>,
+    preset: Res<crate::lighting::Preset>,
     tool: Res<RoomTool>,
     view: Res<View>,
     play: Res<Playtest>,
@@ -663,7 +717,7 @@ fn state(
         "frame": frame.0,
         "headless": mode.headless,
         "window": window.single().ok().map(window_json),
-        "editor": level_json(&editor),
+        "editor": with_lighting(level_json(&editor), &preset),
         "selection": tool_json(&tool, &editor),
         "view": view_json(&view),
         "playtest": play_json(&editor, &play),
@@ -682,14 +736,18 @@ fn catalog(_: In<Option<Value>>) -> BrpResult {
         ),
         "sides": { "0": "-Z (north)", "1": "+X (east)", "2": "+Z (south)", "3": "-X (west)" },
         "props": props::types().iter().enumerate().map(|(i, def)| {
-            let prop = Prop { scale: 1., kind: i, position: [0., 0., 0.], rotation: 0. };
-            json!({
+            let prop = Prop { free: false, scale: 1., kind: i, position: [0., 0., 0.], rotation: 0. };
+            let mut entry = json!({
                 "index": i,
                 "kind": def.id,
                 "label": def.label,
                 "size": prop.bounds().map(|(min, max)| (max - min).to_array()),
                 "mount": mount_json(def.mount),
-            })
+            });
+            if let Some(hang) = def.hang {
+                entry["hang"] = json!(hang);
+            }
+            entry
         }).collect::<Vec<_>>(),
         "wall_styles": WallStyle::all().enumerate().map(|(i, s)| json!({
             "index": i, "name": style_name(s), "label": s.label(), "asset": s.asset(),
@@ -700,6 +758,12 @@ fn catalog(_: In<Option<Value>>) -> BrpResult {
             "corner": s.corner.as_ref().map(|c| json!({
                 "asset": c.asset, "cuts": c.cuts.name(), "open": c.open,
             })),
+        })).collect::<Vec<_>>(),
+        "lighting_presets": std::iter::once("default")
+            .chain(crate::pack::get().lighting_presets.keys().map(String::as_str))
+            .collect::<Vec<_>>(),
+        "ceiling_styles": floors::ceiling_styles().iter().enumerate().map(|(i, s)| json!({
+            "index": i, "label": s.label, "asset": s.asset,
         })).collect::<Vec<_>>(),
         "corners": { "ne": "+X/-Z", "se": "+X/+Z", "sw": "-X/+Z", "nw": "-X/-Z" },
         "stair_styles": StairStyle::all().enumerate().map(|(i, s)| {
@@ -979,6 +1043,32 @@ fn floor_paint(
     done(
         &editor,
         json!({ "style": floors::styles()[style].label, "selection": selection_json(selection) }),
+    )
+}
+
+/// Give the selected room cells a ceiling style (`style`), or none (`style:
+/// "none"` or null).
+fn ceiling_paint(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let selection = selection_param(&p, height_param(&p, &editor)?)?;
+    let style = ceiling_style_value(required(&p, "style")?)?;
+    floors::paint_ceiling(&editor.snapshot(), selection, style).map_err(rejected)?;
+    if !editor.paint_ceiling(selection, style) {
+        return Err(rejected("Those cells already have that ceiling"));
+    }
+    settle_tool(&mut tool, &editor);
+    dirty.0 = true;
+    done(
+        &editor,
+        json!({
+            "style": style.map(|c| floors::ceiling_styles()[c].label.as_str()),
+            "selection": selection_json(selection),
+        }),
     )
 }
 
@@ -1271,6 +1361,55 @@ fn show_all(
     Ok(tool_json(&tool, &editor))
 }
 
+/// Show ceilings in the orbit camera too (`enabled`), or toggle them.
+fn show_ceilings(
+    In(params_in): In<Option<Value>>,
+    editor: Res<Editor>,
+    mut tool: ResMut<RoomTool>,
+) -> BrpResult {
+    let p = params(params_in);
+    tool.show_ceilings = match p.get("enabled") {
+        None | Some(Value::Null) => !tool.show_ceilings,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("enabled must be a boolean"))?,
+    };
+    Ok(tool_json(&tool, &editor))
+}
+
+/// Use the pack's lighting preset `preset` ("default" or null for its own
+/// `lighting`).
+fn lighting(
+    In(params_in): In<Option<Value>>,
+    mut preset: ResMut<crate::lighting::Preset>,
+) -> BrpResult {
+    let p = params(params_in);
+    let next = lighting_value(p.get("preset").unwrap_or(&Value::Null))?;
+    preset.set_if_neq(crate::lighting::Preset(next));
+    Ok(json!({ "lighting": preset.0 }))
+}
+
+/// A lighting preset name; "default" or null is the pack's own `lighting`.
+fn lighting_value(v: &Value) -> Result<Option<String>, BrpError> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let name = v
+        .as_str()
+        .ok_or_else(|| invalid("preset must be a name or null"))?;
+    if normalize(name) == "default" {
+        return Ok(None);
+    }
+    crate::pack::get()
+        .lighting_name(name)
+        .map(|n| Some(n.to_string()))
+        .ok_or_else(|| {
+            invalid(format!(
+                "Unknown lighting preset {name}; see editor.catalog"
+            ))
+        })
+}
+
 /// Show or hide the editor overlays (grid, gizmos, help text) for clean captures.
 fn overlays(In(params_in): In<Option<Value>>, mut overlays: ResMut<Overlays>) -> BrpResult {
     let p = params(params_in);
@@ -1398,9 +1537,19 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
                 invalid(format!("floor corner at {:?} is not allowed: {e}", cell.0))
             })?;
         }
-        if style != 0 || corner.is_some() {
-            floor_overrides.insert(cell, floors::Patch { style, corner });
-        }
+        let ceiling = match item.get("ceiling") {
+            Some(v) => ceiling_style_value(v)?,
+            None => None,
+        };
+        floors::set(
+            &mut floor_overrides,
+            cell,
+            floors::Patch {
+                style,
+                corner,
+                ceiling,
+            },
+        );
     }
     floors::prune(&mut floor_overrides, &rooms, &stairs);
     let mut walls = WallOverrides::new();
@@ -1428,6 +1577,7 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
     };
     for (i, item) in list("props")?.into_iter().enumerate() {
         let prop = Prop {
+            free: bool_param(&item, "free")?.unwrap_or(false),
             scale: f32_param(&item, "scale")?.unwrap_or(1.),
             kind: prop_kind_value(required(&item, "kind")?)?,
             position: position_param(&item, "position", 0)?
@@ -1454,6 +1604,7 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
 fn level_import(
     In(params_in): In<Option<Value>>,
     mut editor: ResMut<Editor>,
+    mut preset: ResMut<crate::lighting::Preset>,
     mut tool: ResMut<RoomTool>,
     mut dirty: ResMut<Dirty>,
 ) -> BrpResult {
@@ -1461,6 +1612,8 @@ fn level_import(
     let source = p.get("level").filter(|v| v.is_object()).unwrap_or(&p);
     let level = parse_level(source)?;
     let height = i32_param(source, "height")?;
+    let lighting = lighting_value(source.get("lighting").unwrap_or(&Value::Null))?;
+    preset.set_if_neq(crate::lighting::Preset(lighting));
     editor.remember();
     editor.restore(level);
     if let Some(height) = height.filter(|h| valid_height(*h) && h.abs() <= 2000) {
@@ -1770,6 +1923,7 @@ mod tests {
         let mut e = crate::golden::busy_editor();
         e.props.clear();
         let prop = Prop {
+            free: false,
             kind: props::kind("chest"),
             position: [0., 0., 0.],
             rotation: 23.75 / 90.,
@@ -1891,6 +2045,7 @@ mod tests {
         e.convert_wall(Edge::side(Cell([0, 0, 0]), 0), crate::walls::style("Door"));
         assert!(e.place_prop(
             Prop {
+                free: false,
                 scale: 1.,
                 kind: 0,
                 position: [12.3, 0., 0.4],
@@ -2136,7 +2291,11 @@ mod tests {
         let mut count = 0;
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().is_some_and(|e| e == "json") {
+            // Levels name the styles of their pack; tests run on the bundled one.
+            let bundled = path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("kaykit_"));
+            if bundled && path.extension().is_some_and(|e| e == "json") {
                 let text = std::fs::read_to_string(&path).unwrap();
                 let value: Value = serde_json::from_str(&text).unwrap();
                 let source = value

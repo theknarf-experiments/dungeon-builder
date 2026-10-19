@@ -364,8 +364,7 @@ fn door_visuals(
         }
         *transform = closed;
         if play.active && play.open_doors.contains(&edge) {
-            transform.rotation =
-                closed.rotation * Quat::from_rotation_y(crate::pack::get().door_open_angle());
+            *transform = closed * Transform::from_matrix(crate::pack::get().door_open());
         }
     }
 }

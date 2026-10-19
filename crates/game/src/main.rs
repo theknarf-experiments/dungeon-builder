@@ -10,7 +10,9 @@ mod floors;
 mod golden;
 mod help_menu;
 mod lighting;
+mod materials;
 mod pack;
+mod pack_assets;
 mod physics;
 mod playtest;
 mod prop_picker;
@@ -63,7 +65,13 @@ fn main() {
     }
     let assets = pack::get().models_dir();
     assert!(assets.is_dir(), "{} must exist", assets.display());
+    init_io_pool();
     let mut app = App::new();
+    // The pack's models directory is the default asset source.
+    app.register_asset_source(
+        bevy::asset::io::AssetSourceId::Default,
+        pack_assets::source(pack::get()),
+    );
     let plugins = DefaultPlugins.set(AssetPlugin {
         file_path: assets.to_string_lossy().into_owned(),
         ..default()
@@ -94,6 +102,7 @@ fn main() {
     app.add_plugins((
         bevy::feathers::FeathersPlugins,
         lighting::LightingPlugin,
+        materials::MaterialsPlugin,
         help_menu::HelpPlugin,
         playtest::PlaytestPlugin,
         remote::RemoteControlPlugin(options),
@@ -169,8 +178,14 @@ struct Placement {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Role {
     Floor,
-    Junction,
-    WallSection { edge: Edge, style: WallStyle },
+    /// A ceiling one storey above a room cell, shown only when looking from inside.
+    Ceiling,
+    /// A plain wall model: a junction or a cell-side wall piece.
+    Wall,
+    WallSection {
+        edge: Edge,
+        style: WallStyle,
+    },
     Stair(StairStyle),
     Prop(usize),
 }
@@ -277,6 +292,9 @@ impl Editor {
         }
         if action == FloorAction::Corner {
             return selection.start == selection.end && self.cycle_corner(selection.start, false);
+        }
+        if action == FloorAction::Ceiling {
+            return self.cycle_ceiling(selection, false);
         }
         if !matches!(action, FloorAction::Create | FloorAction::Remove) {
             let Ok(plan) = self.plan_stair_action(selection, action) else {
@@ -426,6 +444,40 @@ impl Editor {
         Ok(plan)
     }
 
+    /// Gives the selected cells the ceiling style `ceiling`, or none.
+    fn paint_ceiling(&mut self, selection: FloorSelection, ceiling: Option<usize>) -> bool {
+        let next = match floors::paint_ceiling(&self.snapshot(), selection, ceiling) {
+            Ok(next) => next,
+            Err(message) => {
+                self.status = message.into();
+                return false;
+            }
+        };
+        if next == self.floors {
+            return false;
+        }
+        self.remember();
+        self.floors = next;
+        self.status = match ceiling {
+            Some(c) => format!("Ceiling: {}", floors::ceiling_styles()[c].label),
+            None => "Ceiling removed".into(),
+        };
+        true
+    }
+
+    /// Moves the selection to the ceiling style after (or, `back`, before) the
+    /// first cell's, with no ceiling between the last style and the first.
+    fn cycle_ceiling(&mut self, selection: FloorSelection, back: bool) -> bool {
+        let count = floors::ceiling_styles().len() as i32 + 1;
+        let current = self
+            .floors
+            .get(&selection.start)
+            .and_then(|p| p.ceiling)
+            .map_or(0, |c| c as i32 + 1);
+        let next = (current + if back { -1 } else { 1 }).rem_euclid(count);
+        self.paint_ceiling(selection, (next > 0).then(|| next as usize - 1))
+    }
+
     fn paint_floor(&mut self, selection: FloorSelection, style: usize) -> bool {
         let next = match floors::paint(&self.snapshot(), selection, style) {
             Ok(next) => next,
@@ -461,11 +513,11 @@ impl Editor {
             return Ok(false);
         }
         self.remember();
-        if style == 0 && corner.is_none() {
-            self.floors.remove(&cell);
-        } else {
-            self.floors.insert(cell, floors::Patch { style, corner });
-        }
+        let patch = floors::Patch {
+            corner,
+            ..current.unwrap_or(floors::DEFAULT)
+        };
+        floors::set(&mut self.floors, cell, patch);
         // Overrides and wall props on edges the cut opened go with their wall.
         rooms::prune_connections(
             &self.rooms,
@@ -584,6 +636,9 @@ impl Editor {
 #[derive(Resource, Default)]
 struct RoomTool {
     show_all: bool,
+    /// Ceilings show in the orbit camera too, not only in the free camera and
+    /// playtest.
+    show_ceilings: bool,
     selected_wall: Option<Edge>,
     hovered_wall: Option<Edge>,
     wall_page: usize,
@@ -663,9 +718,11 @@ enum FloorAction {
     ClearSpawn,
     /// Cycle the selected cell's diagonally cut corner.
     Corner,
+    /// Cycle the selected cells' ceiling style.
+    Ceiling,
 }
 impl FloorAction {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Create,
         Self::Remove,
         Self::Stairs,
@@ -675,6 +732,7 @@ impl FloorAction {
         Self::Spawn,
         Self::ClearSpawn,
         Self::Corner,
+        Self::Ceiling,
     ];
 }
 
@@ -741,6 +799,10 @@ fn visible_floor_actions(editor: &Editor, selection: FloorSelection) -> Vec<Floo
                     && occupied == 1
                     && stair.is_none()
                     && !floors::corner_options(&editor.snapshot(), selection.start).is_empty()
+            }
+            FloorAction::Ceiling => {
+                !floors::ceiling_styles().is_empty()
+                    && floors::eligible(&editor.snapshot(), selection)
             }
             FloorAction::Floor | FloorAction::RotateLeft | FloorAction::RotateRight => {
                 stair.is_some()
@@ -846,9 +908,10 @@ struct FloorSummary;
 struct FloorActionLabel(FloorAction);
 #[derive(Component)]
 struct FloorHighlight;
-/// The text span showing the selected cell's corner in the floor inspector.
+/// The text span showing the selected cell's corner or ceiling in the floor
+/// inspector, after its action's caption.
 #[derive(Component, Clone, Default)]
-struct CornerState;
+struct ActionState;
 #[derive(Component, Clone, Default)]
 struct EditorHelp;
 
@@ -873,6 +936,7 @@ fn floor_action_caption(action: FloorAction) -> impl Scene {
         FloorAction::RotateLeft => &[("Rotate stairs left", false)],
         FloorAction::RotateRight => &[("Rotate stairs right [", false), ("R", true), ("]", false)],
         FloorAction::Corner => &[("Cut corner [", false), ("X", true), ("]: ", false)],
+        FloorAction::Ceiling => &[("Ceiling [", false), ("I", true), ("]: ", false)],
     };
     let spans = spans
         .iter()
@@ -887,12 +951,12 @@ fn floor_action_caption(action: FloorAction) -> impl Scene {
             }
         })
         .collect::<Vec<_>>();
-    let corner = (action == FloorAction::Corner).then(|| {
+    let corner = matches!(action, FloorAction::Corner | FloorAction::Ceiling).then(|| {
         let marker = FloorActionLabel(action);
         bsn_list! {
             TextSpan("none")
             marker
-            CornerState
+            ActionState
             TextFont { font_size: bevy::text::FontSize::Px(16.) }
         }
     });
@@ -1018,7 +1082,7 @@ fn setup(mut commands: Commands) {
 }
 
 #[derive(Component)]
-struct EditorCamera;
+pub(crate) struct EditorCamera;
 
 #[allow(clippy::too_many_arguments)]
 fn navigate(
@@ -1139,10 +1203,55 @@ fn navigate(
     **camera = Transform::from_translation(view.target + offset).looking_at(view.target, Vec3::Y);
 }
 
+/// Stack for each asset loading thread. Decoding a pack's large textures
+/// overflows the default 2 MiB in unoptimised builds.
+const IO_STACK_SIZE: usize = 8 << 20;
+
+/// Creates Bevy's IO task pool (which `TaskPoolPlugin` then keeps) with its
+/// default thread count but [`IO_STACK_SIZE`] stacks.
+fn init_io_pool() {
+    let threads = (bevy::tasks::available_parallelism() as f32 * 0.25).round() as usize;
+    bevy::tasks::IoTaskPool::get_or_init(|| {
+        bevy::tasks::TaskPoolBuilder::new()
+            .num_threads(threads.clamp(1, 4))
+            .thread_name("IO Task Pool".into())
+            .stack_size(IO_STACK_SIZE)
+            .build()
+    });
+}
+
+/// Gives `entity` the scenes of `asset`: the model file's scene directly, or
+/// one child scene per part of a kit entry.
+pub(crate) fn insert_model(entity: &mut EntityCommands, server: &AssetServer, asset: &str) {
+    let pack = pack::get();
+    match pack.parts(asset).as_slice() {
+        [part] if part.transform == Mat4::IDENTITY && part.materials.is_none() => {
+            entity.insert(WorldAssetRoot(server.load(pack.scene_path(part.model))));
+        }
+        parts => {
+            entity.insert_if_new(Visibility::default());
+            let parent = entity.id();
+            for (i, part) in parts.iter().enumerate() {
+                let mut child = entity.commands();
+                let mut child = child.spawn((
+                    WorldAssetRoot(server.load(pack.scene_path(part.model))),
+                    Transform::from_matrix(part.transform),
+                    ChildOf(parent),
+                ));
+                // Read through the installed pack for a 'static borrow.
+                if part.materials.is_some()
+                    && let Some(def) = pack.kit.get(asset).and_then(|parts| parts.get(i))
+                {
+                    child.insert(materials::PartMaterials(&def.materials));
+                }
+            }
+        }
+    }
+}
+
 fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Placement) {
     let entity = commands
         .spawn((
-            WorldAssetRoot(server.load(pack::get().scene_path(&placement.asset))),
             Transform::from_translation(Vec3::from_array(placement.position))
                 .with_rotation(Quat::from_rotation_y(
                     placement.rotation * std::f32::consts::FRAC_PI_2,
@@ -1151,8 +1260,12 @@ fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Pl
             Placed(placement.floor),
         ))
         .id();
+    insert_model(&mut commands.entity(entity), server, &placement.asset);
     if let Some(edge) = physics::door_edge(placement) {
         commands.entity(entity).insert(playtest::DoorRoot(edge));
+    }
+    if placement.role == Role::Ceiling {
+        commands.entity(entity).insert(CeilingModel);
     }
     if let Role::Prop(kind) = placement.role
         && props::types()
@@ -1170,13 +1283,17 @@ fn spawn_placement(commands: &mut Commands, server: &AssetServer, placement: &Pl
                 color: Color::linear_rgb(light.color[0], light.color[1], light.color[2]),
                 intensity: light.intensity,
                 range: light.range,
-                shadow_maps_enabled: false,
+                shadow_maps_enabled: light.shadows,
                 ..default()
             },
             Transform::from_translation(Vec3::from_array(light.offset)),
         ));
     }
 }
+
+/// A ceiling model, hidden while the orbit camera looks down on the level.
+#[derive(Component)]
+struct CeilingModel;
 
 /// Set when the level changed and the placed models must be regenerated.
 #[derive(Resource, Default)]
@@ -1359,6 +1476,9 @@ fn edit(
     if keys.just_pressed(KeyCode::KeyH) {
         room_tool.show_all = !room_tool.show_all;
     }
+    if keys.just_pressed(KeyCode::KeyV) {
+        room_tool.show_ceilings = !room_tool.show_ceilings;
+    }
     // Losing focus only drops an in-progress drag; selections survive so a remote
     // collaborator can keep working while this window is in the background.
     if !window.focused {
@@ -1423,6 +1543,18 @@ fn edit(
     {
         let back = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
         if editor.cycle_corner(selection.start, back) {
+            room_tool.cancel_props();
+            rebuild = true;
+        }
+    }
+    if !ctrl
+        && keys.just_pressed(KeyCode::KeyI)
+        && room_tool.placing_prop.is_none()
+        && room_tool.selected_prop.is_none()
+        && let Some(selection) = room_tool.selected_floor
+    {
+        let back = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        if editor.cycle_ceiling(selection, back) {
             room_tool.cancel_props();
             rebuild = true;
         }
@@ -1752,7 +1884,7 @@ fn update_floor_inspector(
     mut parts: Query<(&mut Node, Has<FloorPanelBackground>), FloorPanelFilter>,
     mut summary: Single<&mut Text, With<FloorSummary>>,
     mut actions: Query<(&FloorActionLabel, &mut TextColor, Option<&mut Node>)>,
-    mut corner_state: Query<&mut TextSpan, With<CornerState>>,
+    mut states: Query<(&mut TextSpan, &FloorActionLabel), With<ActionState>>,
 ) {
     let selection = tool.selected_floor;
     let visible = selection
@@ -1788,14 +1920,18 @@ fn update_floor_inspector(
         .filter(|s| s.start == s.end)
         .and_then(|s| editor.floors.get(&s.start))
         .and_then(|p| Some((p.corner?, floors::corner_def(p.style)?.open)));
-    for mut span in &mut corner_state {
-        span.0 = match corner {
-            Some((corner, open)) => format!(
+    let ceiling = selection
+        .and_then(|s| editor.floors.get(&s.start))
+        .and_then(|p| floors::ceiling_styles().get(p.ceiling?));
+    for (mut span, label) in &mut states {
+        span.0 = match (label.0, corner, ceiling) {
+            (FloorAction::Corner, Some((corner, open)), _) => format!(
                 "{} ({})",
                 corner.name().to_uppercase(),
                 if open { "cut" } else { "edge" }
             ),
-            None => "none".into(),
+            (FloorAction::Ceiling, _, Some(def)) => def.label.clone(),
+            _ => "none".into(),
         };
     }
     for (label, mut color, node) in &mut actions {
@@ -1818,6 +1954,7 @@ fn update_floor_inspector(
                     | FloorAction::Spawn
                     | FloorAction::ClearSpawn
                     | FloorAction::Corner
+                    | FloorAction::Ceiling
             ) || editor.plan_stair_action(s, label.0).is_ok()
         });
         color.0 = if enabled {
@@ -1831,11 +1968,20 @@ fn update_floor_inspector(
 fn floor_visibility(
     editor: Res<Editor>,
     tool: Res<RoomTool>,
+    view: Res<View>,
     play: Res<playtest::Playtest>,
-    mut placed: Query<(&Placed, &mut Visibility)>,
+    mut placed: Query<(&Placed, &mut Visibility, Has<CeilingModel>)>,
 ) {
-    for (placement, mut visibility) in &mut placed {
-        *visibility = if play.active || tool.show_all || placement.0 <= editor.height as f32 {
+    // The orbit camera looks down through where ceilings would be.
+    let inside = play.active || view.free.is_some() || tool.show_ceilings;
+    for (placement, mut visibility, ceiling) in &mut placed {
+        *visibility = if ceiling && !inside {
+            Visibility::Hidden
+        } else if play.active
+            || view.free.is_some()
+            || tool.show_all
+            || placement.0 <= editor.height as f32
+        {
             Visibility::Visible
         } else {
             Visibility::Hidden
@@ -2019,6 +2165,7 @@ mod tests {
             (FloorAction::Create, "Create room", "C"),
             (FloorAction::Remove, "Remove cells [Backspace]", "Backspace"),
             (FloorAction::Corner, "Cut corner [X]: none", "X"),
+            (FloorAction::Ceiling, "Ceiling [I]: none", "I"),
         ] {
             let root = app
                 .world_mut()
@@ -2043,9 +2190,12 @@ mod tests {
             }
             let corners: Vec<_> = children
                 .iter()
-                .filter(|child| world.get::<CornerState>(*child).is_some())
+                .filter(|child| world.get::<ActionState>(*child).is_some())
                 .collect();
-            assert_eq!(corners.len(), usize::from(action == FloorAction::Corner));
+            assert_eq!(
+                corners.len(),
+                usize::from(matches!(action, FloorAction::Corner | FloorAction::Ceiling))
+            );
         }
     }
 
@@ -2368,7 +2518,14 @@ mod tests {
                 TextColor::default(),
             ))
             .id();
-        let state = app.world_mut().spawn((TextSpan::new(""), CornerState)).id();
+        let state = app
+            .world_mut()
+            .spawn((
+                TextSpan::new(""),
+                ActionState,
+                FloorActionLabel(FloorAction::Corner),
+            ))
+            .id();
         app.update();
         assert_eq!(app.world().get::<Node>(row).unwrap().display, Display::Flex);
         assert_eq!(app.world().get::<TextSpan>(state).unwrap().0, "none");

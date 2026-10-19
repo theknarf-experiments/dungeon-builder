@@ -1,0 +1,418 @@
+// Asset pack manifest for the Quaternius Modular SciFi MegaKit (free edition)
+// in `scifi_pack/`. The manifest lives outside the pack so the pack directory
+// stays exactly as downloaded.
+//
+// Every path is relative to this file. See `dungeon_pack/pack.ron` for the
+// meaning of each section; this file notes only what differs for this kit.
+// Run the editor on it with `cargo run -- --pack packs/scifi.ron`.
+(
+    name: "Quaternius Modular SciFi MegaKit",
+    // Models sit in per-category folders below glTF/ (Walls, Platforms, Props,
+    // ...) and are named by file stem. The glTF files expect their textures
+    // beside them, but the kit ships them in Textures/.
+    models: (dir: "../scifi_pack/glTF", extension: "gltf", scene: 0, textures: ["../scifi_pack/Textures"]),
+    // Platforms are 4x4 and paper thin, with their walkable top at y = 0. A
+    // storey is a 3-unit wall plus its 2-unit top trim.
+    grid: (tile: 4.0, floor_step: 5, floor_surface: 0.0),
+    // Kit entries assemble the models the sections below place. Each part is
+    // scaled, then turned by quarter turns about Y (each maps +X to -Z), then
+    // offset.
+    //
+    // The kit's wall pieces stand on the -X side of a cell centred on their
+    // origin and face +X; `turns: 3` moves them onto the north side facing +Z,
+    // as `walls.sides` expects. Its corner pieces wrap the cell at (-2, -2), so
+    // the offset centres that cell on the origin.
+    kit: {
+        "wall": [
+            (model: "WallBand_Straight", turns: 3),
+            (model: "TopCables_Straight", turns: 3),
+        ],
+        "wall_inner_corner": [
+            (model: "WallBand_Corner_Square_Inner", offset: (2.0, 0.0, 2.0)),
+            (model: "TopCables_Corner_Square_Inner", offset: (2.0, 0.0, 2.0)),
+        ],
+        "wall_outer_corner": [
+            (model: "WallBand_Corner_Square_Outer", offset: (2.0, 0.0, 2.0)),
+            (model: "TopCables_Corner_Square_Outer", offset: (2.0, 0.0, 2.0)),
+        ],
+        "wall_band_broken": [
+            (model: "WallBand_Straight_Broken", turns: 3),
+            (model: "TopCables_Straight", turns: 3),
+        ],
+        "wall_astra": [
+            (model: "WallAstra_Straight", turns: 3),
+            (model: "TopCables_Straight", turns: 3),
+        ],
+        "wall_astra_divided": [
+            (model: "WallAstra_Straight_Divided", turns: 3),
+            (model: "TopCables_Straight", turns: 3),
+        ],
+        "wall_astra_flat": [
+            (model: "WallAstra_Straight_Flat", turns: 3),
+            (model: "TopCables_Straight", turns: 3),
+        ],
+        "wall_astra_window": [
+            (model: "WallAstra_Straight_Window", turns: 3),
+            (model: "TopCables_Straight", turns: 3),
+        ],
+        "wall_astra_flat_window": [
+            (model: "WallAstra_Straight_Flat_Window", turns: 3),
+            (model: "TopCables_Straight", turns: 3),
+        ],
+        "wall_astra_broken": [
+            (model: "WallAstra_Straight_Broken", turns: 3),
+            (model: "TopCables_Straight", turns: 3),
+        ],
+        "wall_window": [
+            (model: "WallWindow_Straight", turns: 3),
+            (model: "TopWindow_Straight", turns: 3),
+        ],
+        // Panelled (Astra) and window walls have their own corners; the
+        // padded tops slope in toward the room like a low ceiling.
+        "panel_inner_corner": [
+            (model: "WallAstra_Corner_Square_Inner", offset: (2.0, 0.0, 2.0)),
+            (model: "TopCables_Corner_Square_Inner", offset: (2.0, 0.0, 2.0)),
+        ],
+        "panel_outer_corner": [
+            (model: "WallAstra_Corner_Square_Outer", offset: (2.0, 0.0, 2.0)),
+            (model: "TopCables_Corner_Square_Outer", offset: (2.0, 0.0, 2.0)),
+        ],
+        "padded_panel": [
+            (model: "WallAstra_Straight", turns: 3),
+            (model: "TopWindow_Straight", turns: 3),
+        ],
+        "padded_panel_window": [
+            (model: "WallAstra_Straight_Window", turns: 3),
+            (model: "TopWindow_Straight", turns: 3),
+        ],
+        "padded_panel_flat_window": [
+            (model: "WallAstra_Straight_Flat_Window", turns: 3),
+            (model: "TopWindow_Straight", turns: 3),
+        ],
+        "padded_panel_divided": [
+            (model: "WallAstra_Straight_Divided", turns: 3),
+            (model: "TopWindow_Straight", turns: 3),
+        ],
+        "padded_panel_flat": [
+            (model: "WallAstra_Straight_Flat", turns: 3),
+            (model: "TopWindow_Straight", turns: 3),
+        ],
+        "padded_panel_inner_corner": [
+            (model: "WallAstra_Corner_Square_Inner", offset: (2.0, 0.0, 2.0)),
+            (model: "TopWindow_Corner_Curve_Inner", offset: (2.0, 0.0, 2.0)),
+        ],
+        "padded_panel_outer_corner": [
+            (model: "WallAstra_Corner_Square_Outer", offset: (2.0, 0.0, 2.0)),
+            (model: "TopWindow_Corner_Curve_Outer", offset: (2.0, 0.0, 2.0)),
+        ],
+        "window_inner_corner": [
+            (model: "WallWindow_Corner_Square_Inner", offset: (2.0, 0.0, 2.0)),
+            (model: "TopWindow_Corner_Curve_Inner", offset: (2.0, 0.0, 2.0)),
+        ],
+        "window_outer_corner": [
+            (model: "WallWindow_Corner_Square_Outer", offset: (2.0, 0.0, 2.0)),
+            (model: "TopWindow_Corner_Curve_Outer", offset: (2.0, 0.0, 2.0)),
+        ],
+        // Preview_2's corridor: panelled walls under a padded ceiling that
+        // slopes in from the wall tops. The free kit has no padded surface, so
+        // a window wall's pane carries the padded material (with its normal
+        // map for the cushions), tilted in over the wall; the rest of the
+        // window is hidden. The panelled windows glow green.
+        "slope_panel": [
+            (model: "WallAstra_Straight", turns: 3),
+            (model: "WallWindow_Straight", pivot: (-2.07, 1.0, 0.0), rotation: (0.0, 0.0, -50.0), turns: 3, offset: (0.0, 2.05, 0.37), materials: {"M_Glass": (base_color: Some((1.0, 1.0, 1.0, 1.0)), alpha: Some(Opaque), metallic: Some(0.0), roughness: Some(1.0), base_color_texture: Some("T_PaddedWall_BaseColor.png"), normal_map_texture: Some("T_PaddedWall_Normal.png"), orm_texture: Some("T_PaddedWall_ORM.png"), uv_scale: Some((2.0, 2.0))), "MI_Trim_01": (hidden: Some(true)), "MI_Trim_02": (hidden: Some(true)), "MI_PaddedWall": (hidden: Some(true))}),
+        ],
+        "slope_panel_divided": [
+            (model: "WallAstra_Straight_Divided", turns: 3),
+            (model: "WallWindow_Straight", pivot: (-2.07, 1.0, 0.0), rotation: (0.0, 0.0, -50.0), turns: 3, offset: (0.0, 2.05, 0.37), materials: {"M_Glass": (base_color: Some((1.0, 1.0, 1.0, 1.0)), alpha: Some(Opaque), metallic: Some(0.0), roughness: Some(1.0), base_color_texture: Some("T_PaddedWall_BaseColor.png"), normal_map_texture: Some("T_PaddedWall_Normal.png"), orm_texture: Some("T_PaddedWall_ORM.png"), uv_scale: Some((2.0, 2.0))), "MI_Trim_01": (hidden: Some(true)), "MI_Trim_02": (hidden: Some(true)), "MI_PaddedWall": (hidden: Some(true))}),
+        ],
+        "slope_panel_flat": [
+            (model: "WallAstra_Straight_Flat", turns: 3),
+            (model: "WallWindow_Straight", pivot: (-2.07, 1.0, 0.0), rotation: (0.0, 0.0, -50.0), turns: 3, offset: (0.0, 2.05, 0.37), materials: {"M_Glass": (base_color: Some((1.0, 1.0, 1.0, 1.0)), alpha: Some(Opaque), metallic: Some(0.0), roughness: Some(1.0), base_color_texture: Some("T_PaddedWall_BaseColor.png"), normal_map_texture: Some("T_PaddedWall_Normal.png"), orm_texture: Some("T_PaddedWall_ORM.png"), uv_scale: Some((2.0, 2.0))), "MI_Trim_01": (hidden: Some(true)), "MI_Trim_02": (hidden: Some(true)), "MI_PaddedWall": (hidden: Some(true))}),
+        ],
+        "slope_panel_window": [
+            (model: "WallAstra_Straight_Window", turns: 3, materials: {"M_Glass": (base_color: Some((0.1, 0.25, 0.1, 1.0)), alpha: Some(Opaque), emissive: Some((0.04, 0.14, 0.03)), roughness: Some(0.1))}),
+            (model: "WallWindow_Straight", pivot: (-2.07, 1.0, 0.0), rotation: (0.0, 0.0, -50.0), turns: 3, offset: (0.0, 2.05, 0.37), materials: {"M_Glass": (base_color: Some((1.0, 1.0, 1.0, 1.0)), alpha: Some(Opaque), metallic: Some(0.0), roughness: Some(1.0), base_color_texture: Some("T_PaddedWall_BaseColor.png"), normal_map_texture: Some("T_PaddedWall_Normal.png"), orm_texture: Some("T_PaddedWall_ORM.png"), uv_scale: Some((2.0, 2.0))), "MI_Trim_01": (hidden: Some(true)), "MI_Trim_02": (hidden: Some(true)), "MI_PaddedWall": (hidden: Some(true))}),
+        ],
+        "slope_panel_broken": [
+            (model: "WallAstra_Straight_Broken", turns: 3),
+            (model: "WallWindow_Straight", pivot: (-2.07, 1.0, 0.0), rotation: (0.0, 0.0, -50.0), turns: 3, offset: (0.0, 2.05, 0.37), materials: {"M_Glass": (base_color: Some((1.0, 1.0, 1.0, 1.0)), alpha: Some(Opaque), metallic: Some(0.0), roughness: Some(1.0), base_color_texture: Some("T_PaddedWall_BaseColor.png"), normal_map_texture: Some("T_PaddedWall_Normal.png"), orm_texture: Some("T_PaddedWall_ORM.png"), uv_scale: Some((2.0, 2.0))), "MI_Trim_01": (hidden: Some(true)), "MI_Trim_02": (hidden: Some(true)), "MI_PaddedWall": (hidden: Some(true))}),
+        ],
+        "slope_panel_flat_window": [
+            (model: "WallAstra_Straight_Flat_Window", turns: 3),
+            (model: "WallWindow_Straight", pivot: (-2.07, 1.0, 0.0), rotation: (0.0, 0.0, -50.0), turns: 3, offset: (0.0, 2.05, 0.37), materials: {"M_Glass": (base_color: Some((1.0, 1.0, 1.0, 1.0)), alpha: Some(Opaque), metallic: Some(0.0), roughness: Some(1.0), base_color_texture: Some("T_PaddedWall_BaseColor.png"), normal_map_texture: Some("T_PaddedWall_Normal.png"), orm_texture: Some("T_PaddedWall_ORM.png"), uv_scale: Some((2.0, 2.0))), "MI_Trim_01": (hidden: Some(true)), "MI_Trim_02": (hidden: Some(true)), "MI_PaddedWall": (hidden: Some(true))}),
+        ],
+        // A black box hanging down the middle of a one-cell corridor, 1.2
+        // wide and 0.75 deep, hiding where the sloped ceilings' tops end.
+        "black_ceiling": [
+            (model: "Platform_Simple", scale: (0.3, 1.0, 1.0), offset: (0.0, -0.75, 0.0), materials: {"MI_Trim_03": (base_color: Some((0.004, 0.004, 0.004, 1.0)), metallic: Some(0.0), roughness: Some(1.0), reflectance: Some(0.0))}),
+            (model: "Platform_Simple", scale: (0.1875, 1.0, 1.0), rotation: (0.0, 0.0, 90.0), offset: (-0.6, -0.375, 0.0), materials: {"MI_Trim_03": (base_color: Some((0.004, 0.004, 0.004, 1.0)), metallic: Some(0.0), roughness: Some(1.0), reflectance: Some(0.0))}),
+            (model: "Platform_Simple", scale: (0.1875, 1.0, 1.0), rotation: (0.0, 0.0, 90.0), offset: (0.6, -0.375, 0.0), materials: {"MI_Trim_03": (base_color: Some((0.004, 0.004, 0.004, 1.0)), metallic: Some(0.0), roughness: Some(1.0), reflectance: Some(0.0))}),
+        ],
+        "wall_cables": [
+            (model: "WallBand_Straight", turns: 3),
+            (model: "TopCables_Straight_Hanging", turns: 3),
+        ],
+        // Door frames are centred on their wall line, running along X; the two
+        // sliding leaves meet in the middle, one turned to mirror the other.
+        "door": [
+            (model: "Door_Frame_Square", offset: (0.0, 0.0, -2.0)),
+            (model: "Door_Simple", offset: (0.0, 0.0, -2.0)),
+            (model: "Door_Simple", turns: 2, offset: (0.0, 0.0, -2.0)),
+        ],
+        "door_heavy": [
+            (model: "Door_Frame_A", offset: (0.0, 0.0, -2.0)),
+            (model: "Door_Simple", offset: (0.0, 0.0, -2.0)),
+            (model: "Door_Simple", turns: 2, offset: (0.0, 0.0, -2.0)),
+        ],
+        "door_sealed": [(model: "Door_Frame_Square_Blocked", offset: (0.0, 0.0, -2.0))],
+        // A 4-long rail running along -Z from its origin.
+        "railing": [(model: "Prop_Rail_4", turns: 1, offset: (2.0, 0.0, -2.0))],
+        // The kit's tallest stairs rise 3 over 6; stretched to the 5-unit storey.
+        "stairs": [
+            (model: "Platform_Stairs_4WideTall", scale: (1.0, 1.6666666, 1.0)),
+            (model: "Platform_Rails_4WideTall", scale: (1.0, 1.6666666, 1.0)),
+        ],
+        "stairs_open": [(model: "Platform_Stairs_4WideTall", scale: (1.0, 1.6666666, 1.0))],
+        // Rises 2 over 4; stretched to rise 5 over 6.
+        "ramp": [(model: "Platform_Ramp_4Wide", scale: (1.0, 2.5, 1.5))],
+        // Crates and aliens have their origin at their centre.
+        "crate_small": [(model: "Prop_Crate3", offset: (0.0, 0.5, 0.0))],
+        "crate_large": [(model: "Prop_Crate4", offset: (0.0, 0.56, 0.0))],
+        // Floor props rest on their bounds, so a turned part needs no offset.
+        "barrel_lying": [(model: "Prop_Barrel_Large", rotation: (0.0, 0.0, 90.0))],
+        "alien_cyclop": [(model: "Alien_Cyclop", offset: (0.0, 1.09, 0.0))],
+        "alien_oculichrysalis": [(model: "Alien_Oculichrysalis", offset: (0.0, 0.87, 0.0))],
+        "alien_scolitex": [(model: "Alien_Scolitex", offset: (0.0, 1.08, 0.0))],
+        // Ceiling lights stick out along -X from the wall top; turned to face +Z.
+        "light_small": [(model: "Prop_Light_Small", turns: 1)],
+        "light_wide": [(model: "Prop_Light_Wide", turns: 1)],
+        // Floor decals and vents are flat at y = 0; lifted off the floor.
+        "decal_logo": [(model: "Decal_Logo", offset: (0.0, 0.005, 0.0))],
+        "decal_sign": [(model: "Decal_Sign", offset: (0.0, 0.005, 0.0))],
+        "decal_x": [(model: "Decal_XSign", offset: (0.0, 0.005, 0.0))],
+        "decal_dashes": [(model: "Decal_Dashes", offset: (0.0, 0.005, 0.0))],
+        "decal_line": [(model: "Decal_Line_Straight", offset: (0.0, 0.005, 0.0))],
+        // Decal_Line_90.gltf names a buffer file the kit does not ship, so the
+        // sharp corner is unusable; the rounded one stands in.
+        "decal_line_corner": [(model: "Decal_Line_90_Round", offset: (0.0, 0.005, 0.0))],
+        "decal_line_curve": [(model: "Decal_Line_90_Round_Large", offset: (0.0, 0.005, 0.0))],
+        "decal_line_bend": [(model: "Decal_Line_Bend1_L", offset: (0.0, 0.005, 0.0))],
+        "vent_big": [(model: "Prop_Vent_Big", offset: (0.0, 0.075, 0.0))],
+        "vent_small": [(model: "Prop_Vent_Small", offset: (0.0, 0.005, 0.0))],
+        "vent_wide": [(model: "Prop_Vent_Wide", offset: (0.0, 0.005, 0.0))],
+    },
+    walls: (
+        height: 5.0,
+        pick_half_depth: 0.55,
+        // The thickest wall reaches 0.44 into the room.
+        clearance_half_depth: 0.45,
+        highlight_depth: 1.7,
+        // Walls stand along the room's cell sides rather than centred on the
+        // edges, with L-shaped pieces at inner and outer corners.
+        sides: (
+            straight: "wall",
+            inner_corner: "wall_inner_corner",
+            outer_corner: "wall_outer_corner",
+        ),
+        styles: [
+            (id: "Plain", label: "Plain wall", asset: "wall"),
+            (id: "Door", label: "Door", asset: "door", door: true),
+            (id: "HeavyDoor", label: "Heavy door", asset: "door_heavy", door: true),
+            (id: "SealedDoor", label: "Sealed door", asset: "door_sealed"),
+            (id: "Window", label: "Window", asset: "wall_window", inner_corner: "window_inner_corner", outer_corner: "window_outer_corner"),
+            (id: "Panel", label: "Panelled wall", asset: "wall_astra", inner_corner: "panel_inner_corner", outer_corner: "panel_outer_corner"),
+            (id: "PanelDivided", label: "Divided panels", asset: "wall_astra_divided", inner_corner: "panel_inner_corner", outer_corner: "panel_outer_corner"),
+            (id: "PanelFlat", label: "Flat panels", asset: "wall_astra_flat", inner_corner: "panel_inner_corner", outer_corner: "panel_outer_corner"),
+            (id: "PanelWindow", label: "Panelled window", asset: "wall_astra_window", inner_corner: "panel_inner_corner", outer_corner: "panel_outer_corner"),
+            (id: "PanelFlatWindow", label: "Flat panelled window", asset: "wall_astra_flat_window", inner_corner: "panel_inner_corner", outer_corner: "panel_outer_corner"),
+            (id: "PanelBroken", label: "Broken panels", asset: "wall_astra_broken", inner_corner: "panel_inner_corner", outer_corner: "panel_outer_corner"),
+            (id: "Broken", label: "Broken wall", asset: "wall_band_broken"),
+            (id: "Cables", label: "Hanging cables", asset: "wall_cables"),
+            (id: "Open", label: "No wall (open side)", open: true),
+            (id: "Railing", label: "Railing", asset: "railing"),
+            // Panelled walls under the sloping padded top.
+            (id: "PaddedPanel", label: "Padded panels", asset: "padded_panel", inner_corner: "padded_panel_inner_corner", outer_corner: "padded_panel_outer_corner"),
+            (id: "PaddedPanelWindow", label: "Padded panelled window", asset: "padded_panel_window", inner_corner: "padded_panel_inner_corner", outer_corner: "padded_panel_outer_corner"),
+            (id: "PaddedPanelFlatWindow", label: "Padded flat window", asset: "padded_panel_flat_window", inner_corner: "padded_panel_inner_corner", outer_corner: "padded_panel_outer_corner"),
+            (id: "PaddedPanelDivided", label: "Padded divided panels", asset: "padded_panel_divided", inner_corner: "padded_panel_inner_corner", outer_corner: "padded_panel_outer_corner"),
+            (id: "PaddedPanelFlat", label: "Padded flat panels", asset: "padded_panel_flat", inner_corner: "padded_panel_inner_corner", outer_corner: "padded_panel_outer_corner"),
+            // Panelled walls under a padded ceiling sloping in from their tops.
+            (id: "SlopePanel", label: "Panels, sloped ceiling", asset: "slope_panel"),
+            (id: "SlopePanelDivided", label: "Divided panels, sloped ceiling", asset: "slope_panel_divided"),
+            (id: "SlopePanelFlat", label: "Flat panels, sloped ceiling", asset: "slope_panel_flat"),
+            (id: "SlopePanelWindow", label: "Window, sloped ceiling", asset: "slope_panel_window"),
+            (id: "SlopePanelFlatWindow", label: "Flat window, sloped ceiling", asset: "slope_panel_flat_window"),
+            (id: "SlopePanelBroken", label: "Broken panels, sloped ceiling", asset: "slope_panel_broken"),
+        ],
+    ),
+    stairs: (
+        under_floor: "Platform_Simple",
+        styles: [
+            (
+                id: "Stairs",
+                label: "Stairs",
+                asset: "stairs",
+                length: Some(2),
+                run: Some(6.08),
+                width: Some(4.2467),
+                pick_half_height: 3.1,
+                ramp: Some((half_width: 2.1233, tread_half_width: 1.95, tread_lift: 0.05, rail_lift: 1.2, bottom: -0.1)),
+            ),
+            (
+                id: "OpenStairs",
+                label: "Open stairs",
+                asset: "stairs_open",
+                length: Some(2),
+                run: Some(6.08),
+                pick_half_height: 2.5,
+                ramp: Some((half_width: 2.0, tread_half_width: 1.95, tread_lift: 0.05, rail_lift: 0.05, bottom: -0.1)),
+            ),
+            (
+                id: "Ramp",
+                label: "Ramp",
+                asset: "ramp",
+                length: Some(2),
+                run: Some(6.0),
+                pick_half_height: 2.5,
+                ramp: Some((half_width: 2.0, tread_half_width: 1.95, tread_lift: 0.0, rail_lift: 0.0, bottom: -0.1)),
+            ),
+        ],
+    ),
+    // The door leaves slide apart along their own -X.
+    doors: (leaf_suffix: "Door_Simple", slide: (-1.75, 0.0, 0.0), clearance: 0.85),
+    floors: (
+        styles: [
+            (label: "Metal", safe_spawn: true, recipe: Single(asset: "Platform_Metal", rotate: false)),
+            (label: "Metal 2", safe_spawn: true, recipe: Single(asset: "Platform_Metal2", rotate: false)),
+            (label: "Simple", safe_spawn: true, recipe: Single(asset: "Platform_Simple", rotate: false)),
+            (label: "Simple 2", safe_spawn: true, recipe: Single(asset: "Platform_Simple2", rotate: false)),
+            (label: "Plates", safe_spawn: true, recipe: Single(asset: "Platform_3Plates", rotate: false)),
+            (label: "Centre plate", safe_spawn: true, recipe: Single(asset: "Platform_CenterPlate", rotate: false)),
+            (label: "Dark plates", safe_spawn: true, recipe: Single(asset: "Platform_DarkPlates", rotate: false)),
+            (label: "Squares", safe_spawn: true, recipe: Single(asset: "Platform_Squares", rotate: false)),
+            (label: "Cross", safe_spawn: true, recipe: Single(asset: "Platform_X", rotate: false)),
+            (label: "Window", safe_spawn: false, recipe: Single(asset: "Platform_Window_Wide", rotate: false)),
+            (label: "Air", safe_spawn: false, recipe: Open),
+        ],
+    ),
+    // Ceilings are platforms one storey up; the kit's materials are
+    // double-sided, so their undersides show the same plating.
+    ceilings: (
+        styles: [
+            (label: "Metal", asset: "Platform_Metal"),
+            (label: "Plates", asset: "Platform_3Plates"),
+            (label: "Dark plates", asset: "Platform_DarkPlates"),
+            (label: "Squares", asset: "Platform_Squares"),
+            (label: "Simple", asset: "Platform_Simple2"),
+            (label: "Glass", asset: "Platform_Window_Wide"),
+            (label: "Black", asset: "black_ceiling"),
+        ],
+    ),
+    // Props, in gallery order; append-only. `model` names a model file or a
+    // kit entry. Wall props face +Z, away from the wall.
+    props: [
+        (id: "crate_small", label: "Crate"),
+        (id: "crate_large", label: "Large crate"),
+        (id: "barrel", label: "Barrel", model: Some("Prop_Barrel_Large")),
+        (id: "chest", label: "Chest", model: Some("Prop_Chest")),
+        (id: "computer", label: "Computer", model: Some("Prop_Computer")),
+        (id: "item_holder", label: "Item holder", model: Some("Prop_ItemHolder")),
+        (id: "pipe_holder", label: "Pipe holder", model: Some("Prop_PipeHolder")),
+        (id: "floor_light", label: "Floor light", model: Some("Prop_Light_Floor"), light: Some((color: (0.8, 0.9, 1.0), intensity: 8000.0, range: 6.0, offset: (0.0, 0.5, 0.0)))),
+        (id: "fan", label: "Floor fan", model: Some("Prop_Fan_Small")),
+        (id: "clamp", label: "Clamp", model: Some("Prop_Clamp")),
+        (id: "cable", label: "Cable", model: Some("Prop_Cable_1")),
+        (id: "cable_long", label: "Long cable", model: Some("Prop_Cable_3")),
+        (id: "vent_big", label: "Floor vent"),
+        (id: "vent_small", label: "Small floor vent"),
+        (id: "vent_wide", label: "Wide floor vent"),
+        (id: "rail_2", label: "Short rail", model: Some("Prop_Rail_2")),
+        (id: "rail_3", label: "Rail", model: Some("Prop_Rail_3")),
+        (id: "rail_4", label: "Long rail", model: Some("Prop_Rail_4")),
+        (id: "rail_round_small", label: "Curved rail", model: Some("Prop_Rail_Round_Small")),
+        (id: "rail_round_big", label: "Wide curved rail", model: Some("Prop_Rail_Round_Big")),
+        (id: "column_round", label: "Round column", model: Some("Column_Round")),
+        (id: "column_simple", label: "Column", model: Some("Column_Simple")),
+        (id: "column_pipes", label: "Pipe column", model: Some("Column_Pipes")),
+        (id: "column_hollow", label: "Hollow column", model: Some("Column_Hollow")),
+        (id: "alien_cyclop", label: "Cyclops alien"),
+        (id: "alien_oculichrysalis", label: "Oculichrysalis alien"),
+        (id: "alien_scolitex", label: "Scolitex alien"),
+        (id: "decal_logo", label: "Logo decal"),
+        (id: "decal_sign", label: "Sign decal"),
+        (id: "decal_x", label: "X decal"),
+        (id: "decal_dashes", label: "Dashes decal"),
+        (id: "decal_line", label: "Line decal"),
+        (id: "light_small", label: "Wall light", mount: Some((height: 4.85, inset: 0.05)), light: Some((color: (0.85, 0.92, 1.0), intensity: 60000.0, range: 12.0, offset: (0.0, -0.4, 0.6)))),
+        (id: "light_wide", label: "Wide wall light", mount: Some((height: 4.85, inset: 0.05)), light: Some((color: (0.85, 0.92, 1.0), intensity: 90000.0, range: 14.0, offset: (0.0, -0.4, 0.6)))),
+        (id: "access_point", label: "Access panel", model: Some("Prop_AccessPoint"), mount: Some((height: 0.0, inset: 0.25))),
+        // Ceiling props hang flush under the ceiling (or the floor above).
+        (id: "ceiling_light", label: "Ceiling light", model: Some("Prop_Light_Wide"), hang: Some(0.0), light: Some((color: (0.85, 0.92, 1.0), intensity: 90000.0, range: 14.0, offset: (-0.66, -0.6, 0.0)))),
+        (id: "ceiling_light_small", label: "Small ceiling light", model: Some("Prop_Light_Small"), hang: Some(0.0), light: Some((color: (0.85, 0.92, 1.0), intensity: 50000.0, range: 10.0, offset: (-0.43, -0.6, 0.0)))),
+        (id: "ceiling_truss", label: "Ceiling truss", model: Some("Column_MetalSupport"), hang: Some(0.0)),
+        (id: "ceiling_truss_curve", label: "Curved ceiling truss", model: Some("Column_MetalSupport_Curve"), hang: Some(0.0)),
+        (id: "round_platform", label: "Round platform", model: Some("Platform_Round1")),
+        (id: "column_tall", label: "Two-storey column", model: Some("Column_Large_Straight")),
+        (id: "column_astra", label: "Panel fin", model: Some("Column_Astra")),
+        (id: "decal_line_corner", label: "Line corner decal"),
+        (id: "decal_line_curve", label: "Curved line decal"),
+        (id: "decal_line_bend", label: "Bent line decal"),
+        (id: "barrel_lying", label: "Fallen barrel"),
+        // A wide lamp at the top of a 3-unit wall, under a sloping ceiling.
+        (id: "wall_top_light", label: "Wall-top light", model: Some("Prop_Light_Wide"), mount: Some((height: 2.95, inset: 0.25)), light: Some((color: (1.0, 0.93, 0.85), intensity: 18000.0, range: 12.0, offset: (-0.66, -0.5, 0.3)))),
+    ],
+    // Darker looks a level can choose (`dungeon-cli lighting Interior`), for
+    // enclosed rooms under ceilings lit by their lamps, like the kit's preview
+    // renders.
+    lighting_presets: {
+        "Interior": (
+            background: (0.01, 0.012, 0.016),
+            ambient: (color: (0.7, 0.8, 1.0), brightness: 35.0),
+            sun: (illuminance: 0.0, shadows: false),
+            tonemapping: KhronosPbrNeutral,
+            exposure_ev100: 9.5,
+            bloom: Some((intensity: 0.3, threshold: 1.2, threshold_softness: 0.4)),
+            environment: Some((sky: (0.6, 0.7, 0.8), horizon: (0.3, 0.33, 0.38), ground: (0.08, 0.08, 0.1), intensity: 160.0)),
+        ),
+        "Corridor": (
+            background: (0.0, 0.0, 0.0),
+            ambient: (color: (1.0, 0.97, 0.92), brightness: 35.0),
+            sun: (illuminance: 0.0, shadows: false),
+            tonemapping: KhronosPbrNeutral,
+            exposure_ev100: 9.1,
+            bloom: Some((intensity: 0.15, threshold: 1.5, threshold_softness: 0.4)),
+            environment: Some((sky: (0.8, 0.8, 0.82), horizon: (0.5, 0.5, 0.52), ground: (0.2, 0.2, 0.2), intensity: 60.0)),
+        ),
+        "Specimen lab": (
+            background: (0.01, 0.02, 0.012),
+            ambient: (color: (0.55, 1.0, 0.5), brightness: 30.0),
+            sun: (illuminance: 0.0, shadows: false),
+            tonemapping: KhronosPbrNeutral,
+            exposure_ev100: 9.5,
+            bloom: Some((intensity: 0.35, threshold: 1.2, threshold_softness: 0.4)),
+            environment: Some((sky: (0.45, 0.7, 0.45), horizon: (0.2, 0.35, 0.2), ground: (0.05, 0.08, 0.05), intensity: 160.0)),
+        ),
+    },
+    // The kit's glTF materials are plain PBR; its preview renders use custom
+    // shaders. These changes bring back translucent glass, bright lamps and
+    // the small indicator lights of the trim atlas.
+    materials: {
+        "M_Glass": (base_color: Some((0.3, 0.4, 0.4, 0.3)), alpha: Some(Blend), metallic: Some(0.0), roughness: Some(0.05)),
+        "M_Light": (emissive: Some((3.0, 3.0, 3.0))),
+        "MI_Trim_01": (emissive: Some((4.0, 4.0, 4.0)), emissive_texture: Some("T_Trim_01_Emissive.png")),
+    },
+    // A cool interior. The kit is mostly metal, which reflects its
+    // surroundings, so an environment map does much of the lighting; bloom
+    // makes the emissive strips glow.
+    lighting: (
+        background: (0.02, 0.025, 0.035),
+        ambient: (color: (0.75, 0.85, 1.0), brightness: 300.0),
+        sun: (color: (0.9, 0.95, 1.0), illuminance: 8000.0, direction: (0.45, 1.6, 0.9), shadows: true),
+        fill: Some((color: (0.6, 0.75, 1.0), illuminance: 1500.0, direction: (-1.0, 0.7, -0.3), shadows: false)),
+        tonemapping: KhronosPbrNeutral,
+        exposure_ev100: 10.0,
+        bloom: Some((intensity: 0.25, threshold: 1.5, threshold_softness: 0.3)),
+        environment: Some((sky: (0.8, 0.88, 1.0), horizon: (0.45, 0.5, 0.6), ground: (0.15, 0.16, 0.2), intensity: 1200.0)),
+    ),
+)
