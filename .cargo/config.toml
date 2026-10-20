@@ -1,0 +1,4 @@
+# The editor names no asset pack itself; `cargo run` uses this one unless
+# DUNGEON_PACK is already set or `--pack` is given.
+[env]
+DUNGEON_PACK = { value = "packs/dungeon_pack.ron", relative = true }

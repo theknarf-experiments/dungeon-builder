@@ -1,7 +1,8 @@
-//! Asset pack manifest: everything the editor knows about the bundled model pack.
+//! Asset pack manifest: everything the editor knows about the models it places.
 //!
-//! The pack is described by `packs/dungeon_pack.ron`. It is loaded once into a
-//! process-wide [`Pack`] that pure functions read through [`get`].
+//! The editor names no models or packs itself. `main` loads the manifest given
+//! by `--pack` or `DUNGEON_PACK` once into a process-wide [`Pack`] that pure
+//! functions read through [`get`].
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -1978,8 +1979,9 @@ fn validate_junctions(junctions: &Junctions) -> Result<(), String> {
 
 static PACK: OnceLock<Pack> = OnceLock::new();
 
-/// The bundled pack manifest, `<project root>/packs/dungeon_pack.ron`.
-pub fn default_path() -> PathBuf {
+/// The manifest the tests run against, one of the packs bundled with the repository.
+#[cfg(test)]
+pub fn test_manifest() -> PathBuf {
     crate::project_root().join("packs/dungeon_pack.ron")
 }
 
@@ -1989,11 +1991,14 @@ pub fn install(pack: Pack) -> Result<(), String> {
         .map_err(|_| "The asset pack is already installed".to_string())
 }
 
-/// The installed pack. Loads `packs/dungeon_pack.ron` on first use when nothing
-/// was installed (as in tests), panicking with the load error. It never reads
-/// `DUNGEON_PACK`; only `main` does, so tests stay hermetic.
+/// The installed pack. Tests, which install nothing, get [`test_manifest`]
+/// on first use; they never read `DUNGEON_PACK`, so they stay hermetic.
 pub fn get() -> &'static Pack {
-    PACK.get_or_init(|| Pack::load(&default_path()).unwrap_or_else(|e| panic!("{e}")))
+    #[cfg(test)]
+    return PACK.get_or_init(|| Pack::load(&test_manifest()).unwrap_or_else(|e| panic!("{e}")));
+    #[cfg(not(test))]
+    PACK.get()
+        .expect("the asset pack is installed at startup, before anything reads it")
 }
 
 #[cfg(test)]
@@ -2001,12 +2006,12 @@ mod tests {
     use super::*;
 
     fn kaykit_text() -> String {
-        std::fs::read_to_string(default_path()).unwrap()
+        std::fs::read_to_string(test_manifest()).unwrap()
     }
 
     #[test]
     fn kaykit_manifest_parses() {
-        let pack = Pack::load(&default_path()).unwrap();
+        let pack = Pack::load(&test_manifest()).unwrap();
         assert_eq!(pack.name, "KayKit Dungeon Remastered");
         assert_eq!(pack.grid.tile, 4.0);
         assert_eq!(pack.half_tile(), 2.0);
@@ -2436,7 +2441,7 @@ mod tests {
             &text[..start],
             &text[end..]
         );
-        let root = default_path().parent().unwrap().to_path_buf();
+        let root = test_manifest().parent().unwrap().to_path_buf();
         let pack = Pack::parse(&text, root).unwrap();
         assert_eq!(pack.props.len(), 3);
         assert_eq!(pack.props[2].model(), "does_not_exist");
@@ -2723,7 +2728,7 @@ mod tests {
 
     #[test]
     fn missing_corner_model_is_reported_by_field() {
-        let models = default_path().with_extension("").join("Assets/gltf");
+        let models = test_manifest().with_extension("").join("Assets/gltf");
         let text = tiny_text()
             .replace(
                 "\"../../../../packs/dungeon_pack/Assets/gltf\"",
@@ -2878,7 +2883,7 @@ mod tests {
 
     #[test]
     fn kaykit_pack_tunes_its_own_lighting() {
-        let pack = Pack::load(&default_path()).unwrap();
+        let pack = Pack::load(&test_manifest()).unwrap();
         let lighting = &pack.lighting;
         assert_ne!(*lighting, Lighting::default());
         assert!(lighting.fill.is_some());
@@ -2983,7 +2988,7 @@ mod tests {
         );
 
         // A manifest elsewhere, pointing at the real model directory by absolute path.
-        let models = default_path().with_extension("").join("Assets/gltf");
+        let models = test_manifest().with_extension("").join("Assets/gltf");
         let text = tiny
             .replace(
                 "\"../../../../packs/dungeon_pack/Assets/gltf\"",

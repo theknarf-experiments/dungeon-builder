@@ -945,7 +945,7 @@ mod tests {
     }
     #[test]
     fn junction_table_drives_assets() {
-        let text = std::fs::read_to_string(crate::pack::default_path())
+        let text = std::fs::read_to_string(crate::pack::test_manifest())
             .unwrap()
             .replace("asset: \"wall_half\"", "asset: \"j_end\"")
             .replace("asset: \"wall\"", "asset: \"j_straight\"")

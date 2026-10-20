@@ -1050,7 +1050,7 @@ mod tests {
 
     #[test]
     fn fixture_recipe_drives_floor_assets() {
-        let text = std::fs::read_to_string(pack::default_path()).unwrap();
+        let text = std::fs::read_to_string(pack::test_manifest()).unwrap();
         let start = text.find("    floors: (").unwrap();
         let fixture = format!(
             "{}{}",

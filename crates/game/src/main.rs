@@ -44,6 +44,7 @@ fn overlay_lift(delta: f32) -> f32 {
     pack::get().grid.floor_surface + delta
 }
 
+#[cfg(test)]
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -56,11 +57,17 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let manifest = options
+    let Some(manifest) = options
         .pack
         .clone()
         .or_else(|| std::env::var_os("DUNGEON_PACK").map(PathBuf::from))
-        .unwrap_or_else(pack::default_path);
+    else {
+        eprintln!(
+            "No asset pack: pass --pack path/to/manifest.ron or set DUNGEON_PACK\n{}",
+            remote::Options::USAGE
+        );
+        std::process::exit(2);
+    };
     // `Pack::load` errors already name the manifest path.
     if let Err(message) = pack::Pack::load(&manifest).and_then(pack::install) {
         eprintln!("{message}");

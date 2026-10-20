@@ -77,14 +77,14 @@ enum Command {
         #[command(subcommand)]
         action: SpawnCmd,
     },
-    /// Paint a floor style onto room cells (see `dungeon-cli catalog`; e.g. Dirt in the bundled KayKit pack)
+    /// Paint a floor style onto room cells (see `dungeon-cli catalog`)
     Floor {
         /// Floor style name or index
         style: String,
         #[command(flatten)]
         rect: Rect,
     },
-    /// Give room cells a ceiling style, or none (see `dungeon-cli catalog`; the bundled KayKit pack has none)
+    /// Give room cells a ceiling style, or none (see `dungeon-cli catalog`; a pack may define none)
     Ceiling {
         /// Ceiling style name or index, or none
         style: String,
@@ -103,7 +103,7 @@ enum Command {
         #[arg(long)]
         left: bool,
     },
-    /// Replace one wall section with a style (see `dungeon-cli catalog`; e.g. Door in the bundled KayKit pack)
+    /// Replace one wall section with a style (see `dungeon-cli catalog`)
     Wall {
         /// Cell x next to the wall
         x: i32,
@@ -269,7 +269,7 @@ enum StairsCmd {
         /// Direction of ascent in quarter turns (0 = toward -Z)
         #[arg(long, default_value_t = 0)]
         rotation: i32,
-        /// Stair style name or index (see `dungeon-cli catalog`, e.g. Wide or Long in the bundled KayKit pack); defaults to the first style
+        /// Stair style name or index (see `dungeon-cli catalog`); defaults to the first style
         #[arg(long)]
         style: Option<String>,
     },
@@ -457,7 +457,7 @@ enum SpawnCmd {
 enum PropCmd {
     /// Place a new prop at a world position on the current floor
     Place {
-        /// Prop kind name or index (see `dungeon-cli catalog`; e.g. chest in the bundled KayKit pack)
+        /// Prop kind name or index (see `dungeon-cli catalog`)
         kind: String,
         x: f32,
         z: f32,

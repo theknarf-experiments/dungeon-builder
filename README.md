@@ -251,13 +251,16 @@ built-in reflection methods, and `dungeon-cli --help` lists everything.
 ## Asset pack
 
 The editor knows nothing about specific models. Everything it places comes from
-an asset pack manifest, a [RON](https://github.com/ron-rs/ron) file. The bundled
-KayKit Dungeon Remastered pack is described by `packs/dungeon_pack.ron`, whose
-comments document every field. Load another pack without rebuilding:
+an asset pack manifest, a [RON](https://github.com/ron-rs/ron) file, and the
+code names no pack, model or style: the game needs `--pack` or `DUNGEON_PACK`
+and exits with an error without one. The repository's `.cargo/config.toml` sets
+`DUNGEON_PACK` to the bundled KayKit Dungeon Remastered pack,
+`packs/dungeon_pack.ron` (whose comments document every field), so a plain
+`cargo run` opens it. Load another pack without rebuilding:
 
 ```sh
 cargo run -- --pack path/to/pack.ron      # highest priority
-DUNGEON_PACK=path/to/pack.ron cargo run   # used when --pack is absent
+DUNGEON_PACK=path/to/pack.ron cargo run   # overrides .cargo/config.toml
 cargo run -- --pack packs/scifi_pack.ron  # Quaternius Modular SciFi MegaKit
 cargo run -p game -- --pack crates/game/src/testdata/tiny_pack.ron --headless   # test fixture
 ```
@@ -535,4 +538,6 @@ the manifest's numbers with the model bounds: the stair under-floor against
 `tile` and `floor_surface`, the plain straight wall against `walls.height`, and
 every stair style's model against its `run`, `width`, `pick_half_height` and
 `ramp`, and every floor corner piece against `tile / 2`. It also checks that every
-prop has a readable model. Without `DUNGEON_PACK`, the test does nothing.
+prop has a readable model. Under plain `cargo test` it checks the pack
+`.cargo/config.toml` names. The rest of the test suite runs against the bundled
+manifests whatever `DUNGEON_PACK` says, so it stays hermetic.

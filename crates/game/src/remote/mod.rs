@@ -39,7 +39,7 @@ pub struct Options {
     pub headless: bool,
     pub size: UVec2,
     pub port: Option<u16>,
-    /// Asset pack manifest to load instead of `DUNGEON_PACK` or the bundled pack.
+    /// Asset pack manifest to load instead of `DUNGEON_PACK`.
     pub pack: Option<PathBuf>,
 }
 
@@ -62,8 +62,7 @@ impl Options {
   --size WxH    Window or offscreen resolution (default 1440x960).
   --port N      Bevy Remote Protocol port (default 15702).
   --no-remote   Do not start the remote protocol server.
-  --pack FILE   Asset pack manifest (default: $DUNGEON_PACK, else the bundled
-                packs/dungeon_pack.ron).";
+  --pack FILE   Asset pack manifest (default: $DUNGEON_PACK; one is required).";
 
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self::default();
