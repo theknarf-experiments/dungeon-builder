@@ -63,7 +63,7 @@ impl Options {
   --port N      Bevy Remote Protocol port (default 15702).
   --no-remote   Do not start the remote protocol server.
   --pack FILE   Asset pack manifest (default: $DUNGEON_PACK, else the bundled
-                dungeon_pack/pack.ron).";
+                packs/dungeon_pack.ron).";
 
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self::default();

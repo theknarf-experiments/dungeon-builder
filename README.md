@@ -216,8 +216,8 @@ it anywhere for a screenshot and `view set --orbit` returns to the orbit camera.
 (`dungeon-cli level import levels/kaykit_sample2.json`, then press **H** to show
 the balcony floor). `levels/scifi_sample1.*` is a lab built with the sci-fi
 pack, and `levels/scifi_preview2.*` recreates the sci-fi kit's
-`scifi_pack/Preview_2.png` (run the editor with `--size 1920x1080 --pack
-packs/scifi.ron`, then the script, to compare at the same size). Levels save their lighting preset, ceilings and every prop's free
+`packs/scifi_pack/Preview_2.png` (run the editor with `--size 1920x1080 --pack
+packs/scifi_pack.ron`, then the script, to compare at the same size). Levels save their lighting preset, ceilings and every prop's free
 rotation and scale. `dungeon-cli lighting Interior` switches a level to one of
 the pack's lighting presets, `dungeon-cli ceiling Plates 0 0 3 2` paints
 ceilings, and `dungeon-cli prop place KIND X Z --degrees 30 --scale 1.5` places
@@ -252,24 +252,25 @@ built-in reflection methods, and `dungeon-cli --help` lists everything.
 
 The editor knows nothing about specific models. Everything it places comes from
 an asset pack manifest, a [RON](https://github.com/ron-rs/ron) file. The bundled
-KayKit Dungeon Remastered pack is described by `dungeon_pack/pack.ron`, whose
+KayKit Dungeon Remastered pack is described by `packs/dungeon_pack.ron`, whose
 comments document every field. Load another pack without rebuilding:
 
 ```sh
 cargo run -- --pack path/to/pack.ron      # highest priority
 DUNGEON_PACK=path/to/pack.ron cargo run   # used when --pack is absent
-cargo run -- --pack packs/scifi.ron       # Quaternius Modular SciFi MegaKit
+cargo run -- --pack packs/scifi_pack.ron  # Quaternius Modular SciFi MegaKit
 cargo run -p game -- --pack crates/game/src/testdata/tiny_pack.ron --headless   # test fixture
 ```
 
 A bad manifest stops the game at startup with an error naming the file and the
 field. Paths in the manifest are relative to the manifest file, so a manifest
-can live outside its pack: `packs/scifi.ron` describes the untouched
-`scifi_pack/` download.
+can live outside its pack. Each bundled pack sits in `packs/` with its manifest
+beside it (`packs/dungeon_pack/` and `packs/dungeon_pack.ron`,
+`packs/scifi_pack/` and `packs/scifi_pack.ron`), leaving the downloads untouched.
 
 The two packs are built quite differently, and the manifest covers both:
 
-| | KayKit (`dungeon_pack/pack.ron`) | SciFi MegaKit (`packs/scifi.ron`) |
+| | KayKit (`packs/dungeon_pack.ron`) | SciFi MegaKit (`packs/scifi_pack.ron`) |
 | --- | --- | --- |
 | Model files | one flat folder | category folders (`Walls/`, `Props/`, ...) |
 | Textures | beside the models | a separate `Textures/` folder (`models.textures`) |
@@ -382,7 +383,7 @@ The two packs are built quite differently, and the manifest covers both:
   0.065)`, white ambient at 400, a white shadow-casting sun of 8000 lux from
   `(10, 20, 8)`, no fill, `TonyMcMapface`, exposure 9.7 and no bloom (a `bloom`
   given without some fields uses intensity 0.2, threshold 1.8 and softness
-  0.3). The bundled pack.ron sets its own look, tuned against its sample renders.
+  0.3). The bundled `packs/dungeon_pack.ron` sets its own look, tuned against its sample renders.
   - `background`: clear colour behind the level, sRGB 0..=1. It passes through
     the tonemapper, so dark values come out a little darker and more saturated.
   - `ambient`: `color` (linear RGB) and `brightness` (cd/m²) of the light that
@@ -433,7 +434,7 @@ that juts out), `outer_corner` stands on that outside cell, along its north and
 west sides, facing away from it. Corners are optional; without them each side
 gets a `straight`. Wall styles use the same frame as `straight`. Kit entries
 usually do the turning and re-centring (`turns: 3` and an offset in
-`packs/scifi.ron`).
+`packs/scifi_pack.ron`).
 
 A wall style can name its own `inner_corner` and `outer_corner` (with `sides`
 only). Two walled sides of a cell pair into a corner when their styles name the
@@ -474,7 +475,7 @@ matching corners instead of the plain ones.
   just in front of or above the flame: the pack's flames are not emissive, so
   they glow (and bloom) only where their own light hits them. `shadows: true`
   in the light makes it cast shadows, which is costly; keep it to a few.
-- **Lighting**: tweak `lighting` in pack.ron and restart the game; no rebuild is
+- **Lighting**: tweak `lighting` in the pack manifest and restart the game; no rebuild is
   needed. `dungeon-cli view set --position ... --look-at ...` and `dungeon-cli
   screenshot --clean` make repeatable comparison shots.
 - **Stair style**: append `(id: "Spiral", label: "Spiral stairs", asset:

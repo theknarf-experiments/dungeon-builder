@@ -1,15 +1,16 @@
 // Asset pack manifest for the bundled KayKit Dungeon Remastered pack.
 //
-// Every path is relative to this file. The editor reads only this manifest to
-// find models, so a different pack can replace this directory without a rebuild.
+// The pack itself is `dungeon_pack/` beside this file, as downloaded. Every
+// path is relative to this file. The editor reads only this manifest to find
+// models, so a different pack can replace that directory without a rebuild.
 (
     name: "KayKit Dungeon Remastered",
     // Models are `<asset>.<extension>` files anywhere below `dir`; `scene` picks
     // the glTF scene to spawn (Bevy's `#Scene<n>` label). An optional
     // `textures: ["dir", ...]` lists folders searched for textures a model
     // expects beside it. An optional top-level `kit: { "name": [parts] }`
-    // assembles named models from several files (see packs/scifi.ron).
-    models: (dir: "Assets/gltf", extension: "gltf", scene: 0),
+    // assembles named models from several files (see packs/scifi_pack.ron).
+    models: (dir: "dungeon_pack/Assets/gltf", extension: "gltf", scene: 0),
     // `tile` is the world-space width of one floor cell. KayKit floor tiles are 4x4.
     // `floor_step` is the height between storeys in whole world units; levels sit
     // at y = 0, floor_step, 2 * floor_step, ... `floor_surface` is the height of
@@ -26,7 +27,7 @@
         clearance_half_depth: 0.16,
         highlight_depth: 1.82,
         // Plain walls are laid out by `junctions` (edge-centred sections) or
-        // `sides` (models along cell sides, see packs/scifi.ron).
+        // `sides` (models along cell sides, see packs/scifi_pack.ron).
         // Junction models stand on grid vertices, one per vertex where plain wall
         // edges meet. Each arm spans half an edge. `base_mask` lists the arms of
         // the unrotated model as bits: +X = 1, +Z = 2, -X = 4, -Z = 8. A

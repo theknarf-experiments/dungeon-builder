@@ -1,6 +1,6 @@
 //! Asset pack manifest: everything the editor knows about the bundled model pack.
 //!
-//! The pack is described by `dungeon_pack/pack.ron`. It is loaded once into a
+//! The pack is described by `packs/dungeon_pack.ron`. It is loaded once into a
 //! process-wide [`Pack`] that pure functions read through [`get`].
 use serde::Deserialize;
 use std::{
@@ -1978,9 +1978,9 @@ fn validate_junctions(junctions: &Junctions) -> Result<(), String> {
 
 static PACK: OnceLock<Pack> = OnceLock::new();
 
-/// The bundled pack manifest, `<project root>/dungeon_pack/pack.ron`.
+/// The bundled pack manifest, `<project root>/packs/dungeon_pack.ron`.
 pub fn default_path() -> PathBuf {
-    crate::project_root().join("dungeon_pack/pack.ron")
+    crate::project_root().join("packs/dungeon_pack.ron")
 }
 
 /// Installs the process-wide pack. Call once, before anything reads [`get`].
@@ -1989,7 +1989,7 @@ pub fn install(pack: Pack) -> Result<(), String> {
         .map_err(|_| "The asset pack is already installed".to_string())
 }
 
-/// The installed pack. Loads `dungeon_pack/pack.ron` on first use when nothing
+/// The installed pack. Loads `packs/dungeon_pack.ron` on first use when nothing
 /// was installed (as in tests), panicking with the load error. It never reads
 /// `DUNGEON_PACK`; only `main` does, so tests stay hermetic.
 pub fn get() -> &'static Pack {
@@ -2099,7 +2099,7 @@ mod tests {
     }
 
     fn scifi_path() -> PathBuf {
-        crate::project_root().join("packs/scifi.ron")
+        crate::project_root().join("packs/scifi_pack.ron")
     }
 
     #[test]
@@ -2723,10 +2723,10 @@ mod tests {
 
     #[test]
     fn missing_corner_model_is_reported_by_field() {
-        let models = default_path().parent().unwrap().join("Assets/gltf");
+        let models = default_path().with_extension("").join("Assets/gltf");
         let text = tiny_text()
             .replace(
-                "\"../../../../dungeon_pack/Assets/gltf\"",
+                "\"../../../../packs/dungeon_pack/Assets/gltf\"",
                 &format!("{:?}", models.display().to_string()),
             )
             .replace(
@@ -2983,10 +2983,10 @@ mod tests {
         );
 
         // A manifest elsewhere, pointing at the real model directory by absolute path.
-        let models = default_path().parent().unwrap().join("Assets/gltf");
+        let models = default_path().with_extension("").join("Assets/gltf");
         let text = tiny
             .replace(
-                "\"../../../../dungeon_pack/Assets/gltf\"",
+                "\"../../../../packs/dungeon_pack/Assets/gltf\"",
                 &format!("{:?}", models.display().to_string()),
             )
             .replace("asset: \"wall_gated\"", "asset: \"no_such_wall\"");

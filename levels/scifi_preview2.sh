@@ -1,7 +1,7 @@
 #!/bin/zsh
-# Recreates scifi_pack/Preview_2.png, a white panelled corridor under an orange
+# Recreates packs/scifi_pack/Preview_2.png, a white panelled corridor under an orange
 # padded vault, on a running editor:
-# `cargo run -- --headless --size 1920x1080 --pack packs/scifi.ron &`, then
+# `cargo run -- --headless --size 1920x1080 --pack packs/scifi_pack.ron &`, then
 # `levels/scifi_preview2.sh` and `dungeon-cli screenshot --clean shot.png`.
 c() { ./target/debug/dungeon-cli --compact "$@"; }
 r() { out=$(c "$@" 2>&1) || echo "FAILED: $* -> ${out:0:160}"; }

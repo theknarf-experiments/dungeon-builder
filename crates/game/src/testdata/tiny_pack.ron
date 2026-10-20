@@ -3,7 +3,7 @@
 // Run the editor on it with `cargo run -p game -- --pack crates/game/src/testdata/tiny_pack.ron`.
 (
     name: "Tiny fixture pack",
-    models: (dir: "../../../../dungeon_pack/Assets/gltf"),
+    models: (dir: "../../../../packs/dungeon_pack/Assets/gltf"),
     grid: (tile: 2.0, floor_step: 2, floor_surface: 0.05),
     walls: (
         height: 2.0,

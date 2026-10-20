@@ -1,16 +1,16 @@
 // Asset pack manifest for the Quaternius Modular SciFi MegaKit (free edition)
-// in `scifi_pack/`. The manifest lives outside the pack so the pack directory
+// in `scifi_pack/` beside it. The manifest lives outside the pack so the pack directory
 // stays exactly as downloaded.
 //
-// Every path is relative to this file. See `dungeon_pack/pack.ron` for the
+// Every path is relative to this file. See `packs/dungeon_pack.ron` for the
 // meaning of each section; this file notes only what differs for this kit.
-// Run the editor on it with `cargo run -- --pack packs/scifi.ron`.
+// Run the editor on it with `cargo run -- --pack packs/scifi_pack.ron`.
 (
     name: "Quaternius Modular SciFi MegaKit",
     // Models sit in per-category folders below glTF/ (Walls, Platforms, Props,
     // ...) and are named by file stem. The glTF files expect their textures
     // beside them, but the kit ships them in Textures/.
-    models: (dir: "../scifi_pack/glTF", extension: "gltf", scene: 0, textures: ["../scifi_pack/Textures"]),
+    models: (dir: "scifi_pack/glTF", extension: "gltf", scene: 0, textures: ["scifi_pack/Textures"]),
     // Platforms are 4x4 and paper thin, with their walkable top at y = 0. A
     // storey is a 3-unit wall plus its 2-unit top trim.
     grid: (tile: 4.0, floor_step: 5, floor_surface: 0.0),

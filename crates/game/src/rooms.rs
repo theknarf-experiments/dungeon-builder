@@ -1628,7 +1628,7 @@ mod tests {
     }
 
     fn scifi() -> crate::pack::Pack {
-        crate::pack::Pack::load(&crate::project_root().join("packs/scifi.ron")).unwrap()
+        crate::pack::Pack::load(&crate::project_root().join("packs/scifi_pack.ron")).unwrap()
     }
 
     /// Cell-side wall placements as (asset, cell, rotation), sorted.

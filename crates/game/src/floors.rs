@@ -1085,7 +1085,8 @@ mod tests {
 
     #[test]
     fn ceilings_hang_one_storey_up_except_under_a_floor() {
-        let pack = crate::pack::Pack::load(&crate::project_root().join("packs/scifi.ron")).unwrap();
+        let pack =
+            crate::pack::Pack::load(&crate::project_root().join("packs/scifi_pack.ron")).unwrap();
         assert!(!pack.ceilings.styles.is_empty());
         let step = pack.grid.floor_step;
         let ceiling = Patch {
