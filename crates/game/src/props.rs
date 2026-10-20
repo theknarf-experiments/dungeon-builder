@@ -32,6 +32,8 @@ pub struct Prop {
     /// Placed freely: allowed to run into walls and other props, as set
     /// dressing such as a rack wedged across a corridor.
     pub free: bool,
+    /// The prefab layer item this prop was composed from.
+    pub origin: crate::prefabs::Origin,
 }
 fn model_bounds(kind: usize) -> Option<Bounds> {
     crate::pack::get().prop_bounds(kind)
@@ -387,6 +389,7 @@ pub fn mounted(kind: usize, edge: Edge, room: Cell, along: f32) -> Option<Prop> 
         3
     };
     let mut prop = Prop {
+        origin: Default::default(),
         free: false,
         scale: 1.,
         kind,
@@ -422,6 +425,7 @@ pub fn under_cursor(
 ) -> Prop {
     let height = editor.height;
     let fallback = Prop {
+        origin: Default::default(),
         free: false,
         scale: 1.,
         kind,
@@ -477,6 +481,7 @@ pub fn under_cursor(
     }
     match best {
         Some((_, point)) => Prop {
+            origin: Default::default(),
             free: false,
             kind,
             position: point.to_array(),
@@ -610,6 +615,8 @@ mod tests {
     }
     fn editor() -> Editor {
         let mut e = Editor {
+            layers: Default::default(),
+            editing: None,
             spawn: None,
             height: 0,
             undo: vec![],
@@ -632,6 +639,7 @@ mod tests {
     }
     fn prop(kind: usize, x: f32, z: f32) -> Prop {
         Prop {
+            origin: Default::default(),
             free: false,
             scale: 1.,
             kind,
@@ -649,6 +657,7 @@ mod tests {
             Err("Prop overlaps a wall")
         );
         let free = Prop {
+            origin: Default::default(),
             free: true,
             ..wedged.clone()
         };
@@ -659,6 +668,7 @@ mod tests {
         assert_eq!(validate(&e.snapshot(), &beside, None), Ok(()));
         // Its middle must still be over room floor.
         let outside = Prop {
+            origin: Default::default(),
             free: true,
             ..prop(kind("chest"), 6.4, 0.)
         };
@@ -682,6 +692,7 @@ mod tests {
         );
         let before = e.snapshot();
         let moved = Prop {
+            origin: Default::default(),
             free: false,
             rotation: 1.,
             ..prop(kind("barrel_small"), 3.17, 0.29)
@@ -839,6 +850,7 @@ mod tests {
         for kind in (0..types().len()).filter(|k| types()[*k].mount.is_none()) {
             for rotation in 0..4 {
                 let p = Prop {
+                    origin: Default::default(),
                     free: false,
                     rotation: rotation as f32,
                     ..prop(kind, 0.37, -0.29)
@@ -878,6 +890,7 @@ mod tests {
         for (bad, reason) in [
             (
                 Prop {
+                    origin: Default::default(),
                     free: false,
                     rotation: 1.,
                     ..prop.clone()
@@ -886,6 +899,7 @@ mod tests {
             ),
             (
                 Prop {
+                    origin: Default::default(),
                     free: false,
                     position: [0., 0., -5.5],
                     ..prop.clone()
@@ -894,6 +908,7 @@ mod tests {
             ),
             (
                 Prop {
+                    origin: Default::default(),
                     free: false,
                     position: [0., 1., -6.],
                     ..prop.clone()
@@ -902,6 +917,7 @@ mod tests {
             ),
             (
                 Prop {
+                    origin: Default::default(),
                     free: false,
                     rotation: 2.,
                     ..prop.clone()
@@ -935,6 +951,7 @@ mod tests {
         assert!(e.place_prop(table.clone(), None));
         let top = table.bounds().unwrap().1.y;
         let plate = Prop {
+            origin: Default::default(),
             free: false,
             scale: 1.,
             kind: kind("plate"),
@@ -950,6 +967,7 @@ mod tests {
         assert_eq!(placement.floor, 0.);
         // Nothing supports a prop floating beside the table or hanging over its edge.
         let floating = Prop {
+            origin: Default::default(),
             free: false,
             position: [3., top, 0.],
             ..plate.clone()
@@ -1050,6 +1068,7 @@ mod tests {
     fn scaled_free_rotation_keeps_bounds_rendering_and_support_aligned() {
         let mut e = editor();
         let p = Prop {
+            origin: Default::default(),
             free: false,
             scale: 1.4,
             rotation: 37.5 / 90.,
@@ -1083,6 +1102,7 @@ mod tests {
             None
         );
         let item = Prop {
+            origin: Default::default(),
             free: false,
             scale: 0.7,
             position: [0., max.y, 0.],
@@ -1099,6 +1119,7 @@ mod tests {
             validate(
                 &e.snapshot(),
                 &Prop {
+                    origin: Default::default(),
                     free: false,
                     rotation: f32::NAN,
                     ..p

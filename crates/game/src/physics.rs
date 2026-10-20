@@ -387,6 +387,7 @@ mod tests {
     };
     fn level() -> Snapshot {
         Snapshot {
+            layers: Default::default(),
             spawn: None,
             rooms: BTreeSet::new(),
             regions: vec![],
@@ -596,6 +597,7 @@ mod tests {
         level.walls.insert(scaffold, walls::style("DoorScaffold"));
         level.walls.insert(window, walls::style("WindowOpen"));
         level.props.push(crate::props::Prop {
+            origin: Default::default(),
             free: false,
             scale: 1.,
             kind: 0,

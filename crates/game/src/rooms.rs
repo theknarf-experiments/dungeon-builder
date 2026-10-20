@@ -908,6 +908,7 @@ mod tests {
     /// Cells that receive floor models; floor output is owned by `floors::placements`.
     fn floor_cells(cells: &BTreeSet<Cell>, stairs: &BTreeSet<Stair>) -> BTreeSet<Cell> {
         let level = crate::Snapshot {
+            layers: Default::default(),
             spawn: None,
             rooms: cells.clone(),
             regions: vec![],

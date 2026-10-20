@@ -16,6 +16,8 @@ mod pack;
 mod pack_assets;
 mod physics;
 mod playtest;
+mod prefab_panel;
+mod prefabs;
 mod prop_picker;
 mod props;
 mod remote;
@@ -113,6 +115,8 @@ fn main() {
         bevy::feathers::dark_theme::create_dark_theme(),
     ))
     .insert_resource(Editor {
+        layers: Default::default(),
+        editing: None,
         height: 0,
         spawn: None,
         undo: vec![],
@@ -137,6 +141,7 @@ fn main() {
             floor_picker::setup.after(setup),
             stair_picker::setup.after(setup),
             prop_picker::setup,
+            prefab_panel::setup,
         ),
     )
     .add_systems(
@@ -155,6 +160,7 @@ fn main() {
             update_floor_inspector,
             floor_picker::update,
             stair_picker::update,
+            prefab_panel::update,
             prop_picker::update,
             prop_picker::selected_controls,
             prop_picker::model_layers,
@@ -201,6 +207,7 @@ struct Snapshot {
     stairs: BTreeSet<Stair>,
     floors: floors::Overrides,
     props: Vec<props::Prop>,
+    layers: std::sync::Arc<prefabs::Layers>,
 }
 
 impl Snapshot {
@@ -221,6 +228,11 @@ struct Editor {
     stairs: BTreeSet<Stair>,
     floors: floors::Overrides,
     props: Vec<props::Prop>,
+    /// Base content, prefabs and instances the level above is composed from.
+    layers: std::sync::Arc<prefabs::Layers>,
+    /// The instance whose prefab is open for editing: edits to it change the
+    /// prefab and so every copy, instead of that copy alone.
+    editing: Option<u32>,
     status: String,
 }
 
@@ -234,6 +246,7 @@ impl Editor {
             stairs: self.stairs.clone(),
             floors: self.floors.clone(),
             props: self.props.clone(),
+            layers: self.layers.clone(),
         }
     }
 
@@ -245,6 +258,7 @@ impl Editor {
         self.stairs = level.stairs;
         self.floors = level.floors;
         self.props = level.props;
+        self.layers = level.layers;
     }
 
     /// Effective wall edges: room boundaries minus stair openings and cut corners.
@@ -589,12 +603,16 @@ impl Editor {
 
     fn place_prop_with_undo(
         &mut self,
-        prop: props::Prop,
+        mut prop: props::Prop,
         replacing: Option<usize>,
         remember: bool,
     ) -> bool {
         if replacing.is_some_and(|i| i >= self.props.len()) {
             return false;
+        }
+        // A moved prop stays the same layer item.
+        if let Some(i) = replacing {
+            prop.origin = self.props[i].origin;
         }
         if let Err(message) = props::validate(&self.snapshot(), &prop, replacing) {
             self.status = message.into();
@@ -656,6 +674,10 @@ struct RoomTool {
     prop_preview: Option<props::Prop>,
     drag: Option<FloorDrag>,
     selected_floor: Option<FloorSelection>,
+    /// The prefab being placed, its quarter turns, and the cell under the cursor.
+    placing_prefab: Option<u32>,
+    prefab_turns: u8,
+    prefab_hover: Option<Cell>,
 }
 impl RoomTool {
     fn cancel_props(&mut self) {
@@ -1370,6 +1392,7 @@ fn rebuild(
         return;
     }
     dirty.0 = false;
+    editor.sync();
     let cut = floors::open_edges(&editor.floors);
     let Editor {
         rooms,
@@ -1495,6 +1518,7 @@ fn edit(
         room_tool.selected_floor = None;
         room_tool.cancel_props();
         room_tool.props_open = false;
+        room_tool.placing_prefab = None;
     }
     let mut rebuild = false;
     if ctrl
@@ -1512,7 +1536,9 @@ fn edit(
     }
     if !ctrl && keys.just_pressed(KeyCode::KeyR) {
         let left = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-        if room_tool.placing_prop.is_some() {
+        if room_tool.placing_prefab.is_some() {
+            room_tool.prefab_turns = (room_tool.prefab_turns + if left { 3 } else { 1 }) % 4;
+        } else if room_tool.placing_prop.is_some() {
             room_tool.prop_rotation =
                 (room_tool.prop_rotation + if left { -5. / 90. } else { 5. / 90. }).rem_euclid(4.);
         } else if let Some(i) = room_tool.selected_prop {
@@ -1561,6 +1587,9 @@ fn edit(
             rebuild = true;
         }
     }
+    if !ctrl && keys.just_pressed(KeyCode::KeyP) && room_tool.selected_floor.is_some() {
+        rebuild |= prefab_panel::run(&mut editor, &mut room_tool, prefab_panel::Action::Make);
+    }
     if !ctrl
         && keys.just_pressed(KeyCode::KeyT)
         && room_tool.placing_prop.is_none()
@@ -1604,11 +1633,16 @@ fn edit(
         room_tool.cancel_props();
     }
     room_tool.hovered_wall = None;
+    room_tool.prefab_hover = None;
     if let Some(cursor) = window
         .cursor_position()
         .filter(|cursor| cursor.x < window.width() - 200. || cursor.y < window.height() - 52.)
     {
-        if room_tool.selected_prop.is_some()
+        if prefab_panel::contains(&editor, &room_tool, cursor) {
+            if mouse.just_pressed(MouseButton::Left) {
+                rebuild |= prefab_panel::click(&mut editor, &mut room_tool, cursor);
+            }
+        } else if room_tool.selected_prop.is_some()
             && cursor.x >= window.width() - INSPECTOR_WIDTH
             && cursor.y < prop_picker::SELECTED_HEIGHT
         {
@@ -1682,7 +1716,12 @@ fn edit(
                 InfinitePlane3d::new(Vec3::Y),
             )
         {
-            if let Some(kind) = room_tool.placing_prop {
+            if room_tool.placing_prefab.is_some() {
+                room_tool.prefab_hover = Some(Cell::from_point(point, editor.height));
+                if mouse.just_pressed(MouseButton::Left) {
+                    rebuild |= prefab_panel::place(&mut editor, &mut room_tool);
+                }
+            } else if let Some(kind) = room_tool.placing_prop {
                 let mut prop = props::under_cursor(
                     &editor,
                     kind,
@@ -2044,6 +2083,7 @@ fn draw_grid(
         );
     }
     props::draw(&mut gizmos, &editor, &tool);
+    prefab_panel::draw(&mut gizmos, &editor, &tool);
     if let Some(edge) = tool.hovered_wall {
         outline_wall(&mut gizmos, edge, Color::srgb(0.4, 0.8, 1.));
     }
@@ -2203,6 +2243,8 @@ mod tests {
 
     fn empty_editor() -> Editor {
         Editor {
+            layers: Default::default(),
+            editing: None,
             height: 0,
             spawn: None,
             rooms: BTreeSet::new(),
@@ -2834,6 +2876,8 @@ mod tests {
         let cell = Cell([0, 0, 0]);
         let edge = Edge::side(cell, 0);
         let mut editor = Editor {
+            layers: Default::default(),
+            editing: None,
             height: 0,
             spawn: None,
             rooms: BTreeSet::from([cell]),
@@ -2865,6 +2909,8 @@ mod tests {
         let edge = Edge::side(cell, 0);
         let mut app = App::new();
         app.insert_resource(Editor {
+            layers: Default::default(),
+            editing: None,
             height: 0,
             spawn: None,
             rooms: BTreeSet::from([cell]),
@@ -2908,6 +2954,8 @@ mod tests {
     fn undo_restores_rooms_wall_types_and_stairs() {
         let base = Cell([0, 0, 0]);
         let mut editor = Editor {
+            layers: Default::default(),
+            editing: None,
             height: 0,
             spawn: None,
             rooms: BTreeSet::from([base]),

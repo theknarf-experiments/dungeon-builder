@@ -197,6 +197,16 @@ fn setup(mut commands: Commands) {
             ],
         ),
         (
+            "PREFABS",
+            vec![
+                ("P", "Make a prefab from the selected rooms"),
+                ("Click prefab", "Place copies; R turns, Esc stops"),
+                ("Select copy", "Copy actions in the left panel"),
+                ("Edit prefab", "Edits then change every copy"),
+                ("Revert / Apply", "Drop local changes / share them"),
+            ],
+        ),
+        (
             "CAMERA",
             vec![
                 ("WASD", "Pan the view"),

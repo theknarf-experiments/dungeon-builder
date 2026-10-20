@@ -20,6 +20,8 @@ fn rect(x0: i32, z0: i32, x1: i32, z1: i32, y: i32) -> FloorSelection {
 
 pub(crate) fn busy_editor() -> Editor {
     let mut e = Editor {
+        layers: Default::default(),
+        editing: None,
         spawn: None,
         height: 0,
         undo: vec![],
@@ -135,6 +137,7 @@ pub(crate) fn busy_editor() -> Editor {
         let floor = if k == 9 { 4. } else { 0. };
         let y = floor + props::types()[k].mount.map_or(0., |m| m.height);
         e.props.push(props::Prop {
+            origin: Default::default(),
             free: false,
             scale: 1.,
             kind: k,
@@ -144,6 +147,7 @@ pub(crate) fn busy_editor() -> Editor {
     }
     for r in 0..4u8 {
         e.props.push(props::Prop {
+            origin: Default::default(),
             free: false,
             scale: 1.,
             kind: 0,

@@ -2777,6 +2777,7 @@ mod tests {
         let mut walls = WallOverrides::new();
         walls.insert(edge, WallStyle(1));
         let level = Snapshot {
+            layers: Default::default(),
             spawn: None,
             rooms: rooms.clone(),
             regions: vec![],

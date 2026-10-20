@@ -82,6 +82,7 @@ pub fn choose(tool: &mut RoomTool, cursor: Vec2, size: Vec2) {
     if let Some(kind) = slot_at(cursor, size, scroll_offset(tool, size)) {
         tool.cancel_props();
         tool.placing_prop = Some(kind);
+        tool.placing_prefab = None;
         tool.prop_rotation = 0.;
         tool.prop_scale = 1.;
         tool.selected_floor = None;
@@ -267,6 +268,7 @@ pub fn setup(mut commands: Commands, server: Res<AssetServer>, mut images: ResMu
     for (kind, def) in props::types().iter().enumerate() {
         let anchor = Vec3::new(10000. + kind as f32 * 40., 10000., 0.);
         let prop = props::Prop {
+            origin: Default::default(),
             free: false,
             scale: 1.,
             kind,
@@ -562,6 +564,8 @@ mod tests {
         .init_asset::<WorldAsset>()
         .init_resource::<Assets<Image>>()
         .insert_resource(Editor {
+            layers: Default::default(),
+            editing: None,
             spawn: None,
             height: 0,
             undo: vec![],

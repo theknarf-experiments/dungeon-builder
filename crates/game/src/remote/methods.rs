@@ -47,6 +47,20 @@ pub(super) fn register(plugin: RemotePlugin) -> RemotePlugin {
         .with_method_main("editor.select", select)
         .with_method_main("editor.level.import", level_import)
         .with_method_main("editor.level.clear", level_clear)
+        .with_method_main("editor.prefab.list", prefab_list)
+        .with_method_main("editor.prefab.create", prefab_create)
+        .with_method_main("editor.prefab.place", prefab_place)
+        .with_method_main("editor.prefab.check", prefab_check)
+        .with_method_main("editor.prefab.pick", prefab_pick)
+        .with_method_main("editor.prefab.rename", prefab_rename)
+        .with_method_main("editor.prefab.delete", prefab_delete)
+        .with_method_main("editor.instance.edit", instance_edit)
+        .with_method_main("editor.instance.done", instance_done)
+        .with_method_main("editor.instance.revert", instance_revert)
+        .with_method_main("editor.instance.apply", instance_apply)
+        .with_method_main("editor.instance.move", instance_move)
+        .with_method_main("editor.instance.unpack", instance_unpack)
+        .with_method_main("editor.instance.remove", instance_remove)
         .with_method_main("view.get", view_get)
         .with_method_main("view.set", view_set)
         .with_method_main("view.reset", view_reset)
@@ -212,6 +226,7 @@ fn prop_from_params(
         ));
     }
     Ok(Prop {
+        origin: Default::default(),
         free: bool_param(p, "free")?.unwrap_or_else(|| base.is_some_and(|b| b.free)),
         scale: f32_param(p, "scale")?.unwrap_or_else(|| base.map_or(1., |b| b.scale)),
         kind,
@@ -282,6 +297,8 @@ fn tool_json(tool: &RoomTool, editor: &Editor) -> Value {
         }),
         "prop": tool.selected_prop,
         "placing": tool.placing_prop.map(|k| props::types()[k].id.as_str()),
+        "placing_prefab": tool.placing_prefab,
+        "prefab_rotation": tool.prefab_turns,
         "placing_rotation": tool.prop_rotation,
         "moving": tool.moving_prop,
         "preview": tool.prop_preview.as_ref().map(|p| prop_json(None, p)),
@@ -719,6 +736,7 @@ fn state(
         "window": window.single().ok().map(window_json),
         "editor": with_lighting(level_json(&editor), &preset),
         "selection": tool_json(&tool, &editor),
+        "prefabs": prefabs_json(&editor),
         "view": view_json(&view),
         "playtest": play_json(&editor, &play),
     }))
@@ -736,7 +754,7 @@ fn catalog(_: In<Option<Value>>) -> BrpResult {
         ),
         "sides": { "0": "-Z (north)", "1": "+X (east)", "2": "+Z (south)", "3": "-X (west)" },
         "props": props::types().iter().enumerate().map(|(i, def)| {
-            let prop = Prop { free: false, scale: 1., kind: i, position: [0., 0., 0.], rotation: 0. };
+            let prop = Prop { free: false, scale: 1., kind: i, position: [0., 0., 0.], rotation: 0., origin: Default::default() };
             let mut entry = json!({
                 "index": i,
                 "kind": def.id,
@@ -1567,6 +1585,7 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
         &floors::open_edges(&floor_overrides),
     );
     let mut level = Snapshot {
+        layers: Default::default(),
         spawn: None,
         rooms,
         regions,
@@ -1577,6 +1596,7 @@ fn parse_level(v: &Value) -> Result<Snapshot, BrpError> {
     };
     for (i, item) in list("props")?.into_iter().enumerate() {
         let prop = Prop {
+            origin: Default::default(),
             free: bool_param(&item, "free")?.unwrap_or(false),
             scale: f32_param(&item, "scale")?.unwrap_or(1.),
             kind: prop_kind_value(required(&item, "kind")?)?,
@@ -1610,11 +1630,14 @@ fn level_import(
 ) -> BrpResult {
     let p = params(params_in);
     let source = p.get("level").filter(|v| v.is_object()).unwrap_or(&p);
-    let level = parse_level(source)?;
+    let mut level = parse_level(source)?;
+    // The imported level is all the level's own content; the prefab library stays.
+    level.layers = std::sync::Arc::new(editor.layers.library());
     let height = i32_param(source, "height")?;
     let lighting = lighting_value(source.get("lighting").unwrap_or(&Value::Null))?;
     preset.set_if_neq(crate::lighting::Preset(lighting));
     editor.remember();
+    editor.editing = None;
     editor.restore(level);
     if let Some(height) = height.filter(|h| valid_height(*h) && h.abs() <= 2000) {
         editor.height = height;
@@ -1646,7 +1669,10 @@ fn level_clear(
         return Err(rejected("Level is already empty"));
     }
     editor.remember();
+    let library = std::sync::Arc::new(editor.layers.library());
+    editor.editing = None;
     editor.restore(Snapshot {
+        layers: library,
         spawn: None,
         rooms: BTreeSet::new(),
         regions: vec![],
@@ -1741,6 +1767,393 @@ fn view_set(
 fn view_reset(_: In<Option<Value>>, mut view: ResMut<View>) -> BrpResult {
     *view = View::default();
     Ok(view_json(&view))
+}
+
+// ---------------------------------------------------------------------------
+// Prefabs
+// ---------------------------------------------------------------------------
+
+fn override_json(key: prefabs::Key, value: Option<&prefabs::Value>) -> Value {
+    use prefabs::{Key, Value as V};
+    match (key, value) {
+        (Key::Cell(c), v) => {
+            json!({ "kind": "cell", "cell": cell_json(c), "removed": v.is_none() })
+        }
+        (Key::Wall(e), v) => {
+            let style = match v {
+                Some(V::Wall(s)) => *s,
+                _ => WallStyle::PLAIN,
+            };
+            json!({ "kind": "wall", "wall": edge_json(e, style) })
+        }
+        (Key::Floor(c), v) => json!({
+            "kind": "floor",
+            "cell": cell_json(c),
+            "style": match v {
+                Some(V::Floor(p)) => floors::styles()[p.style].label.as_str(),
+                _ => floors::styles()[0].label.as_str(),
+            },
+            "corner": match v {
+                Some(V::Floor(p)) => p.corner.map(|c| c.name()),
+                _ => None,
+            },
+        }),
+        (Key::Stair(c), v) => json!({
+            "kind": "stair",
+            "cell": cell_json(c),
+            "stair": match v {
+                Some(V::Stair(s)) => stair_json(s),
+                _ => Value::Null,
+            },
+        }),
+        (Key::Prop(id), v) => json!({
+            "kind": "prop",
+            "id": id,
+            "prop": match v {
+                Some(V::Prop(p)) => prop_json(None, p),
+                _ => Value::Null,
+            },
+        }),
+    }
+}
+
+fn prefabs_json(editor: &Editor) -> Value {
+    let layers = &editor.layers;
+    json!({
+        "editing": editor.editing.filter(|i| layers.instances.contains_key(i)),
+        "prefabs": layers.prefabs.iter().map(|(id, p)| json!({
+            "id": id,
+            "name": p.name,
+            "cells": p.content.keys().filter(|k| matches!(k, prefabs::Key::Cell(_))).count(),
+            "props": p.content.keys().filter(|k| matches!(k, prefabs::Key::Prop(_))).count(),
+            "instances": layers.instances.iter().filter(|(_, i)| i.prefab == *id).map(|(id, _)| id).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "instances": layers.instances.iter().map(|(id, i)| json!({
+            "id": id,
+            "prefab": i.prefab,
+            "name": editor.prefab_name(i.prefab),
+            "offset": cell_json(i.place.offset),
+            "rotation": i.place.turns,
+            "cells": editor.instance_cells(*id).len(),
+            "overrides": layers.overrides(*id).iter().map(|(k, v)| override_json(*k, v.as_ref())).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `prefab`: an id or a name.
+fn prefab_param(p: &Value, editor: &Editor) -> Result<u32, BrpError> {
+    let v = required(p, "prefab")?;
+    let name = match v {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return Err(invalid("prefab must be an id or a name")),
+    };
+    editor.find_prefab(&name).ok_or_else(|| {
+        invalid(format!(
+            "Unknown prefab {name}; editor.prefab.list lists them"
+        ))
+    })
+}
+
+/// `instance` (an id) or `cell` (any cell of the instance).
+fn instance_param(p: &Value, editor: &Editor) -> Result<u32, BrpError> {
+    if let Some(id) = p.get("instance").filter(|v| !v.is_null()) {
+        let id = id
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| invalid("instance must be an id"))?;
+        return editor
+            .layers
+            .instances
+            .contains_key(&id)
+            .then_some(id)
+            .ok_or_else(|| invalid(format!("Unknown instance {id}")));
+    }
+    let cell = required_cell(p, "cell", height_param(p, editor)?)?;
+    editor
+        .instance_at(cell)
+        .ok_or_else(|| rejected("That cell is not part of a prefab instance"))
+}
+
+fn place_param(p: &Value, editor: &Editor, key: &str) -> Result<prefabs::Place, BrpError> {
+    Ok(prefabs::Place {
+        offset: required_cell(p, key, height_param(p, editor)?)?,
+        turns: rotation_param(p, "rotation")?.unwrap_or(0),
+    })
+}
+
+/// The override keys `wall`, `floor` (a cell: its room cell, floor and stair)
+/// and `prop` (an index) name; none means every override.
+fn override_keys(p: &Value, editor: &Editor) -> Result<Vec<prefabs::Key>, BrpError> {
+    use prefabs::Key;
+    let height = height_param(p, editor)?;
+    let mut keys = vec![];
+    if let Some(wall) = p.get("wall").filter(|v| !v.is_null()) {
+        keys.push(Key::Wall(edge_param(wall, height)?));
+    }
+    if let Some(cell) = cell_param(p, "floor", height)? {
+        keys.extend([Key::Cell(cell), Key::Floor(cell), Key::Stair(cell)]);
+    }
+    if let Some(prop) = p.get("prop").filter(|v| !v.is_null()) {
+        let index = prop_index(&json!({ "index": prop }), editor)?;
+        let key = editor.props[index]
+            .origin
+            .0
+            .ok_or_else(|| rejected("That prop is not part of a prefab instance"))?;
+        keys.push(Key::Prop(key.id));
+    }
+    Ok(keys)
+}
+
+/// The instance named by `instance`/`cell`, or else the one overriding `keys`.
+fn overriding_instance(p: &Value, editor: &Editor, keys: &[prefabs::Key]) -> Result<u32, BrpError> {
+    if p.get("instance").is_some_and(|v| !v.is_null())
+        || p.get("cell").is_some_and(|v| !v.is_null())
+    {
+        return instance_param(p, editor);
+    }
+    if keys.is_empty() {
+        return Err(invalid("instance or cell is required"));
+    }
+    editor
+        .layers
+        .overriding(keys)
+        .map(|(id, _)| id)
+        .ok_or_else(|| rejected("No instance overrides that"))
+}
+
+/// Runs a layer change after flushing pending edits, the way the panel does.
+fn prefab_change<T>(
+    editor: &mut Editor,
+    tool: &mut RoomTool,
+    dirty: &mut Dirty,
+    change: impl FnOnce(&mut Editor) -> Result<T, String>,
+) -> Result<T, BrpError> {
+    let out = change(editor).map_err(rejected)?;
+    settle_tool(tool, editor);
+    dirty.0 = true;
+    Ok(out)
+}
+
+fn prefab_list(_: In<Option<Value>>, mut editor: ResMut<Editor>) -> BrpResult {
+    editor.sync();
+    Ok(prefabs_json(&editor))
+}
+
+fn prefab_create(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let selection = selection_param(&p, height_param(&p, &editor)?)?;
+    let name = p.get("name").and_then(Value::as_str).map(str::to_string);
+    let cells = selection.cells().unwrap_or_default();
+    let prefab = prefab_change(&mut editor, &mut tool, &mut dirty, |e| {
+        e.make_prefab(&cells, name.as_deref())
+    })?;
+    let instance = editor
+        .layers
+        .instances
+        .iter()
+        .find(|(_, i)| i.prefab == prefab)
+        .map(|(id, _)| *id);
+    editor.status = format!("Made prefab {}", editor.prefab_name(prefab));
+    done(
+        &editor,
+        json!({ "prefab": prefab, "instance": instance, "prefabs": prefabs_json(&editor) }),
+    )
+}
+
+fn prefab_place(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let prefab = prefab_param(&p, &editor)?;
+    let place = place_param(&p, &editor, "cell")?;
+    let instance = prefab_change(&mut editor, &mut tool, &mut dirty, |e| {
+        e.place_prefab(prefab, place)
+    })?;
+    editor.status = format!("Placed {}", editor.prefab_name(prefab));
+    done(
+        &editor,
+        json!({ "instance": instance, "cells": editor.instance_cells(instance).iter().map(|c| cell_json(*c)).collect::<Vec<_>>() }),
+    )
+}
+
+fn prefab_check(In(params_in): In<Option<Value>>, editor: Res<Editor>) -> BrpResult {
+    let p = params(params_in);
+    let prefab = prefab_param(&p, &editor)?;
+    let place = place_param(&p, &editor, "cell")?;
+    let (cells, fits) = editor.prefab_preview(prefab, place);
+    Ok(json!({
+        "fits": fits.is_ok(),
+        "reason": fits.err(),
+        "cells": cells.iter().map(|c| cell_json(*c)).collect::<Vec<_>>(),
+    }))
+}
+
+/// Starts placing a prefab with the mouse, as clicking it in the panel does;
+/// `prefab: null` stops.
+fn prefab_pick(
+    In(params_in): In<Option<Value>>,
+    editor: Res<Editor>,
+    mut tool: ResMut<RoomTool>,
+) -> BrpResult {
+    let p = params(params_in);
+    let prefab = match p.get("prefab") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(prefab_param(&p, &editor)?),
+    };
+    tool.cancel_props();
+    tool.placing_prefab = prefab;
+    tool.prefab_turns = rotation_param(&p, "rotation")?.unwrap_or(0);
+    tool.selected_floor = None;
+    tool.selected_wall = None;
+    tool.drag = None;
+    Ok(json!({ "placing": tool.placing_prefab, "rotation": tool.prefab_turns }))
+}
+
+fn prefab_rename(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let prefab = prefab_param(&p, &editor)?;
+    let name = required(&p, "name")?
+        .as_str()
+        .ok_or_else(|| invalid("name must be a string"))?
+        .to_string();
+    prefab_change(&mut editor, &mut tool, &mut dirty, |e| {
+        e.rename_prefab(prefab, &name)
+    })?;
+    editor.status = format!("Renamed prefab to {name}");
+    done(&editor, json!({ "prefab": prefab, "name": name }))
+}
+
+fn prefab_delete(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let prefab = prefab_param(&p, &editor)?;
+    if tool.placing_prefab == Some(prefab) {
+        tool.placing_prefab = None;
+    }
+    prefab_change(&mut editor, &mut tool, &mut dirty, |e| {
+        e.delete_prefab(prefab)
+    })?;
+    editor.status = "Prefab deleted".into();
+    done(&editor, json!({ "prefab": prefab }))
+}
+
+fn instance_edit(In(params_in): In<Option<Value>>, mut editor: ResMut<Editor>) -> BrpResult {
+    let p = params(params_in);
+    let id = instance_param(&p, &editor)?;
+    editor.edit_prefab(Some(id)).map_err(rejected)?;
+    done(&editor, json!({ "editing": id }))
+}
+
+fn instance_done(_: In<Option<Value>>, mut editor: ResMut<Editor>) -> BrpResult {
+    editor.edit_prefab(None).map_err(rejected)?;
+    done(&editor, json!({ "editing": Value::Null }))
+}
+
+fn instance_revert(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let keys = override_keys(&p, &editor)?;
+    let id = overriding_instance(&p, &editor, &keys)?;
+    let count = prefab_change(&mut editor, &mut tool, &mut dirty, |e| {
+        e.revert_overrides(id, &keys)
+    })?;
+    editor.status = format!("Reverted {count} override(s)");
+    done(&editor, json!({ "instance": id, "reverted": count }))
+}
+
+fn instance_apply(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let keys = override_keys(&p, &editor)?;
+    let id = overriding_instance(&p, &editor, &keys)?;
+    let count = prefab_change(&mut editor, &mut tool, &mut dirty, |e| {
+        e.apply_overrides(id, &keys)
+    })?;
+    editor.status = format!("Applied {count} override(s) to the prefab");
+    done(&editor, json!({ "instance": id, "applied": count }))
+}
+
+fn instance_move(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let id = instance_param(&p, &editor)?;
+    let mut place = editor.layers.instances[&id].place;
+    if p.get("to").is_some_and(|v| !v.is_null()) {
+        place.offset = place_param(&p, &editor, "to")?.offset;
+    }
+    if let Some(turns) = rotation_param(&p, "rotation")? {
+        place.turns = turns;
+    }
+    prefab_change(&mut editor, &mut tool, &mut dirty, |e| {
+        e.move_instance(id, place)
+    })?;
+    editor.status = "Moved instance".into();
+    done(
+        &editor,
+        json!({ "instance": id, "offset": cell_json(place.offset), "rotation": place.turns }),
+    )
+}
+
+fn instance_unpack(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let id = instance_param(&p, &editor)?;
+    prefab_change(&mut editor, &mut tool, &mut dirty, |e| {
+        e.unpack_instance(id)
+    })?;
+    editor.status = "Unpacked instance into the level".into();
+    done(&editor, json!({ "instance": id }))
+}
+
+fn instance_remove(
+    In(params_in): In<Option<Value>>,
+    mut editor: ResMut<Editor>,
+    mut tool: ResMut<RoomTool>,
+    mut dirty: ResMut<Dirty>,
+) -> BrpResult {
+    let p = params(params_in);
+    let id = instance_param(&p, &editor)?;
+    prefab_change(&mut editor, &mut tool, &mut dirty, |e| {
+        e.remove_instance(id)
+    })?;
+    tool.selected_floor = None;
+    tool.selected_wall = None;
+    editor.status = "Removed instance".into();
+    done(&editor, json!({ "instance": id }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1905,6 +2318,8 @@ mod tests {
 
     fn editor() -> Editor {
         Editor {
+            layers: Default::default(),
+            editing: None,
             height: 0,
             spawn: None,
             undo: vec![],
@@ -1923,6 +2338,7 @@ mod tests {
         let mut e = crate::golden::busy_editor();
         e.props.clear();
         let prop = Prop {
+            origin: Default::default(),
             free: false,
             kind: props::kind("chest"),
             position: [0., 0., 0.],
@@ -2045,6 +2461,7 @@ mod tests {
         e.convert_wall(Edge::side(Cell([0, 0, 0]), 0), crate::walls::style("Door"));
         assert!(e.place_prop(
             Prop {
+                origin: Default::default(),
                 free: false,
                 scale: 1.,
                 kind: 0,

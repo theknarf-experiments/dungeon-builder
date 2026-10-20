@@ -107,6 +107,38 @@ would hide the level, so they stay hidden until **V** shows them. Props whose
 pack entry `hang`s (ceiling lights, trusses) hang just under the ceiling of the
 storey they are placed on.
 
+## Prefabs
+
+A prefab is a reusable piece of level: rooms with their walls, floor styles,
+corners, ceilings, stairs and props. Select floor cells and press **P** (or
+**Make prefab from selection** in the left panel): every room the selection
+touches becomes the prefab, along with the rooms its stairs climb to, and the
+rooms turn into its first copy. Walls between those rooms and the rest of the
+level stay with the level. The panel lists the prefabs; click one, move the
+outline (green fits, red overlaps) and click to place a copy. **R / Shift+R**
+turns it and **Esc** stops. A copy cannot overlap rooms or stairwells.
+
+Copies are linked to their prefab. Selecting a cell, wall or prop of a copy
+shows the copy's actions in the panel:
+
+- Edits to a copy are **local overrides** by default: turn one of its walls
+  into a door, remove a cell, move a prop, and only that copy changes. New
+  rooms drawn beside a copy, and walls between two copies or a copy and the
+  level's own rooms, belong to the level, as connections.
+- **Edit prefab** opens the prefab through that copy (outlined in orange):
+  its edits, and rooms drawn while it is open, change the prefab and so every
+  copy, turned or not. **Finish editing** closes it.
+- **Revert all overrides** drops the copy's local changes; **Apply all
+  overrides to prefab** moves them into the prefab for every copy. With one of
+  the copy's overridden walls, props or cells selected, **Revert to prefab**
+  and **Apply to prefab** do the same for that item alone.
+- **Unpack into level** cuts the copy loose as ordinary level content;
+  **Remove copy** deletes it.
+
+Undo covers every step. Prefabs live in the editor session for now:
+`level export` writes the composed level, and importing it brings the rooms
+back as the level's own content, without the prefab links.
+
 ## Remote control and headless mode
 
 The game serves the [Bevy Remote Protocol](https://docs.rs/bevy_remote) (JSON-RPC
@@ -148,6 +180,14 @@ dungeon-cli level export level.json && dungeon-cli level import level.json
 dungeon-cli select wall 5 1 east          # opens the same inspector panel as a click
 dungeon-cli screenshot shots/editor.png   # waits for models to load, then captures the view
 dungeon-cli state --section editor        # full level as JSON (rooms, walls, stairs, floors, props)
+dungeon-cli prefab create 0 0 --name "Guard room"   # the rooms touching (0, 0) become a prefab
+dungeon-cli prefab place "Guard room" 6 0 --rotation 1
+dungeon-cli prefab check "Guard room" 2 0           # dry run: covered cells and why it would not fit
+dungeon-cli wall 6 1 east Door                      # a local override on that copy
+dungeon-cli instance edit 6 0                       # open its prefab: edits now change every copy
+dungeon-cli instance done
+dungeon-cli instance revert 6 0 --wall 6 1 east     # or apply; omit the filter for all overrides
+dungeon-cli prefab list                             # prefabs, copies and each copy's overrides
 dungeon-cli undo 2
 ```
 

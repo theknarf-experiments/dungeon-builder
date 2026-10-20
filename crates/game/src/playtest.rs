@@ -390,6 +390,8 @@ mod tests {
     #[test]
     fn editor_and_playtest_systems_start_and_switch_together() {
         let mut editor = Editor {
+            layers: Default::default(),
+            editing: None,
             spawn: None,
             height: 0,
             undo: vec![],
@@ -575,6 +577,8 @@ mod tests {
     #[test]
     fn playtest_entry_and_exit_lock_cursor_and_preserve_editor() {
         let mut editor = Editor {
+            layers: Default::default(),
+            editing: None,
             spawn: None,
             height: 0,
             undo: vec![],

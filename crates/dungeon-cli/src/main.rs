@@ -119,6 +119,16 @@ enum Command {
         #[command(subcommand)]
         action: PropCmd,
     },
+    /// Make, list and place reusable prefabs of rooms, walls, floors, stairs and props
+    Prefab {
+        #[command(subcommand)]
+        action: PrefabCmd,
+    },
+    /// Work on a placed prefab copy: edit its prefab, revert or apply its local overrides, move, unpack or remove it
+    Instance {
+        #[command(subcommand)]
+        action: InstanceCmd,
+    },
     /// Undo the last edit (or several)
     Undo {
         /// Number of steps to undo
@@ -284,6 +294,155 @@ enum StairsCmd {
         #[arg(long, conflicts_with = "right")]
         to: Option<i32>,
     },
+}
+
+#[derive(Subcommand)]
+enum PrefabCmd {
+    /// Prefabs, their instances and each instance's local overrides
+    List,
+    /// Make a prefab from the rooms touching a rectangle; they become its first instance
+    Create {
+        #[command(flatten)]
+        rect: Rect,
+        /// Prefab name (defaults to "Prefab N")
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Place a copy with its origin (the first copy's lowest x and z cell) at a cell
+    Place {
+        /// Prefab id or name
+        prefab: String,
+        x: i32,
+        z: i32,
+        /// Quarter turns (each maps +X to -Z)
+        #[arg(long, default_value_t = 0)]
+        rotation: i32,
+    },
+    /// Dry run of place: the cells a copy would cover and why it would not fit
+    Check {
+        prefab: String,
+        x: i32,
+        z: i32,
+        #[arg(long, default_value_t = 0)]
+        rotation: i32,
+    },
+    /// Start placing a prefab with the mouse, as clicking it in the panel does; omit to stop
+    Pick {
+        prefab: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        rotation: i32,
+    },
+    Rename {
+        prefab: String,
+        name: String,
+    },
+    /// Delete a prefab that has no instances
+    Delete {
+        prefab: String,
+    },
+}
+
+/// An instance, by a cell it covers or by id.
+#[derive(Args)]
+struct InstanceTarget {
+    /// Cell x of any cell of the instance
+    x: Option<i32>,
+    /// Cell z of any cell of the instance
+    z: Option<i32>,
+    /// Instance id instead of a cell
+    #[arg(long, conflicts_with_all = ["x", "z"])]
+    id: Option<u32>,
+}
+
+/// Which overrides to revert or apply; none means all of the instance's.
+#[derive(Args)]
+struct OverrideFilter {
+    /// Only the override of this wall
+    #[arg(long, num_args = 3, value_names = ["X", "Z", "SIDE"], allow_negative_numbers = true)]
+    wall: Option<Vec<String>>,
+    /// Only the overrides of this cell: its room cell, floor and stairs
+    #[arg(long, num_args = 2, value_names = ["X", "Z"], allow_negative_numbers = true)]
+    floor: Option<Vec<i32>>,
+    /// Only the override of this prop index
+    #[arg(long)]
+    prop: Option<u32>,
+}
+
+#[derive(Subcommand)]
+enum InstanceCmd {
+    /// Open the instance's prefab: edits to this copy then change every copy
+    Edit {
+        #[command(flatten)]
+        target: InstanceTarget,
+    },
+    /// Stop editing the prefab; edits to copies are local overrides again
+    Done,
+    /// Drop local overrides so the copy matches its prefab again
+    Revert {
+        #[command(flatten)]
+        target: InstanceTarget,
+        #[command(flatten)]
+        only: OverrideFilter,
+    },
+    /// Move local overrides into the prefab, so every copy gets them
+    Apply {
+        #[command(flatten)]
+        target: InstanceTarget,
+        #[command(flatten)]
+        only: OverrideFilter,
+    },
+    /// Move or turn a copy, overrides and all
+    Move {
+        #[command(flatten)]
+        target: InstanceTarget,
+        /// New origin cell
+        #[arg(long, num_args = 2, value_names = ["X", "Z"], allow_negative_numbers = true)]
+        to: Option<Vec<i32>>,
+        /// New quarter turns
+        #[arg(long)]
+        rotation: Option<i32>,
+    },
+    /// Turn a copy into the level's own content, cut loose from its prefab
+    Unpack {
+        #[command(flatten)]
+        target: InstanceTarget,
+    },
+    /// Remove a copy
+    Remove {
+        #[command(flatten)]
+        target: InstanceTarget,
+    },
+}
+
+impl InstanceTarget {
+    fn params(&self, height: Option<i32>) -> Result<Value, String> {
+        let mut p = match (self.id, self.x, self.z) {
+            (Some(id), _, _) => json!({ "instance": id }),
+            (None, Some(x), Some(z)) => json!({ "cell": [x, z] }),
+            (None, None, None) => json!({}),
+            _ => return Err("give both X and Z of a cell of the instance, or --id".into()),
+        };
+        with_height(&mut p, height);
+        Ok(p)
+    }
+}
+
+impl OverrideFilter {
+    fn merge_into(&self, p: &mut Value) {
+        if let Some(wall) = &self.wall {
+            let side = &wall[2];
+            p["wall"] = json!({
+                "cell": [wall[0].parse::<i32>().unwrap_or(0), wall[1].parse::<i32>().unwrap_or(0)],
+                "side": side.parse::<u8>().map_or(json!(side), Value::from),
+            });
+        }
+        if let Some(floor) = &self.floor {
+            p["floor"] = json!(floor);
+        }
+        if let Some(prop) = self.prop {
+            p["prop"] = json!(prop);
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -714,6 +873,86 @@ fn run(cli: Cli) -> Result<Value, Failure> {
                 let mut p = cell(x, z);
                 merge(&mut p, turn(left, to));
                 client.call("editor.stairs.rotate", p)
+            }
+        },
+        Command::Prefab { action } => match action {
+            PrefabCmd::List => client.call("editor.prefab.list", Value::Null),
+            PrefabCmd::Create { rect, name } => {
+                let mut p = rect.params(height)?;
+                if let Some(name) = name {
+                    p["name"] = json!(name);
+                }
+                client.call("editor.prefab.create", p)
+            }
+            PrefabCmd::Place {
+                prefab,
+                x,
+                z,
+                rotation,
+            } => {
+                let mut p = cell(x, z);
+                p["prefab"] = style_value(&prefab);
+                p["rotation"] = json!(rotation);
+                client.call("editor.prefab.place", p)
+            }
+            PrefabCmd::Check {
+                prefab,
+                x,
+                z,
+                rotation,
+            } => {
+                let mut p = cell(x, z);
+                p["prefab"] = style_value(&prefab);
+                p["rotation"] = json!(rotation);
+                client.call("editor.prefab.check", p)
+            }
+            PrefabCmd::Pick { prefab, rotation } => client.call(
+                "editor.prefab.pick",
+                json!({ "prefab": prefab.as_deref().map(style_value), "rotation": rotation }),
+            ),
+            PrefabCmd::Rename { prefab, name } => client.call(
+                "editor.prefab.rename",
+                json!({ "prefab": style_value(&prefab), "name": name }),
+            ),
+            PrefabCmd::Delete { prefab } => client.call(
+                "editor.prefab.delete",
+                json!({ "prefab": style_value(&prefab) }),
+            ),
+        },
+        Command::Instance { action } => match action {
+            InstanceCmd::Edit { target } => {
+                client.call("editor.instance.edit", target.params(height)?)
+            }
+            InstanceCmd::Done => client.call("editor.instance.done", Value::Null),
+            InstanceCmd::Revert { target, only } => {
+                let mut p = target.params(height)?;
+                only.merge_into(&mut p);
+                client.call("editor.instance.revert", p)
+            }
+            InstanceCmd::Apply { target, only } => {
+                let mut p = target.params(height)?;
+                only.merge_into(&mut p);
+                client.call("editor.instance.apply", p)
+            }
+            InstanceCmd::Move {
+                target,
+                to,
+                rotation,
+            } => {
+                let mut p = target.params(height)?;
+                if let Some(to) = to {
+                    p["to"] = json!(to);
+                }
+                if let Some(rotation) = rotation {
+                    p["rotation"] = json!(rotation);
+                }
+                client.call("editor.instance.move", p)
+            }
+            InstanceCmd::Unpack { target } => {
+                client.call("editor.instance.unpack", target.params(height)?)
+            }
+            InstanceCmd::Remove { target } => {
+                client.call("editor.instance.remove", target.params(height)?)
             }
         },
         Command::Spawn { action } => match action {

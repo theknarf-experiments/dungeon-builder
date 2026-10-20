@@ -485,6 +485,8 @@ mod tests {
     use crate::{Editor, FloorAction};
     fn editor() -> Editor {
         Editor {
+            layers: Default::default(),
+            editing: None,
             spawn: None,
             height: 0,
             undo: vec![],
@@ -1092,6 +1094,7 @@ mod tests {
         };
         let (a, b) = (Cell([0, 0, 0]), Cell([1, 0, 0]));
         let level = Snapshot {
+            layers: Default::default(),
             spawn: None,
             // The cell above `b` is a room, whose own floor is `b`'s ceiling.
             rooms: BTreeSet::from([a, b, Cell([1, step, 0])]),
@@ -1130,6 +1133,7 @@ mod tests {
         // The bundled pack has no ceilings, so painting one is refused and
         // pruning drops any that a level names.
         let level = Snapshot {
+            layers: Default::default(),
             spawn: None,
             rooms: BTreeSet::from([cell]),
             regions: vec![],
